@@ -103,6 +103,7 @@ class StructuredDecider:
     def __init__(self, provider: Provider):
         self.provider = provider
         self.name = f"structured:{provider.name}"
+        self.on_request = None  # as in jev.py
 
     async def decide(self, questions: list[Question], *, text="", images=(), state=None):
         if not questions:
@@ -124,10 +125,23 @@ class StructuredDecider:
             ],
         }
         messages = [Message("system", _PROMPT), Message("user", json.dumps(payload))]
-        chunks = [
-            chunk
-            async for chunk in self.provider.stream(messages, images=images, max_tokens=max(800, 128 * len(questions)))
-        ]
+        chunks = None
+        try:
+            chunks = [
+                chunk
+                async for chunk in self.provider.stream(
+                    messages, images=images, max_tokens=max(800, 128 * len(questions))
+                )
+            ]
+        finally:
+            if self.on_request:
+                self.on_request(
+                    backend=self.name,
+                    questions=[q.name for q in questions],
+                    ok=chunks is not None,
+                    ms=round((perf_counter() - start) * 1000, 1),
+                    usage=dict(getattr(getattr(self.provider, "timing", None), "usage", None) or {}),
+                )
         raw = "".join(chunks).strip()
         if raw.startswith("```") and raw.endswith("```"):
             raw = raw[3:-3].removeprefix("json").strip()

@@ -739,7 +739,15 @@ class Brain:
         self._ran_action = False  # an action (click, type, press, ...) ran in this run
         self._drew = False  # a drawing (box, circle, ...) ran in this run
 
+        # For a status display: on_status(thinking | acting | say | checking |
+        # paused, the command or text). Set by the CLI.
+        self.on_status = None
+
     # ------------------------------------------------------------------ utils
+    def _status(self, kind: str, what="") -> None:
+        if self.on_status is not None:
+            self.on_status(kind, what)
+
     def _log(self, type_: str, **fields) -> None:
         if self.telemetry:
             self.telemetry.event(type_, **fields)
@@ -1663,6 +1671,7 @@ class Brain:
             self._task_cmd(cmd)
         elif cmd.verb == "say":
             self.print(f'say: "{cmd.args["text"]}"')
+            self._status("say", cmd.args["text"])
             self.said.append(cmd.args["text"])
             self._spoke = True
         elif cmd.verb in ("answer", "el_answer"):
@@ -1742,6 +1751,7 @@ class Brain:
             self._skip_stopped(cmd, timing, held, typed_state)
             return
         refocus_error = refocus_error or await self._still_in_front(cmd)
+        self._status("acting", cmd)
         changes0 = getattr(self.ring, "changes", None)  # counted, not timed: see _settle
         seq0 = getattr(self.ring, "seq", None)
         if refocus_error:
@@ -2198,6 +2208,7 @@ class Brain:
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
             f"{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB -> {self.provider.name}"
         )
+        self._status("thinking")
         self._log(
             "turn",
             turn=turn,
@@ -2388,6 +2399,7 @@ class Brain:
             ttft_ms=ttft,
             input_tokens=getattr(pt, "input_tokens", None),
             output_tokens=getattr(pt, "output_tokens", None),
+            usage=getattr(pt, "usage", None) or None,
             repeated_chunks=guard.repeats,
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,
@@ -2904,6 +2916,7 @@ class Brain:
             self.feedback.append(f"You wrote done, but {why}. Check the screen and continue, or say what went wrong.")
             return 0.0
         self._verify_held = None
+        self._status("checking")
         if self._frames_held_now() and (why := await self._wait_frames()) is not None:
             self.print(f"done not judged: the app is holding screen frames ({why})")
             self._verify_held = why
@@ -2952,6 +2965,7 @@ class Brain:
         deadline = start + self.cfg.max_seconds
         if took_over and self.user_idle is not None and self.user_idle() < TAKEOVER_IDLE_S:
             self.print(f"interrupted: waiting for the user to be idle for {TAKEOVER_IDLE_S:g} s")
+            self._status("paused")
             while self.user_idle() < TAKEOVER_IDLE_S and not self.killswitch.stopped:
                 if self.clock.now() >= deadline:
                     # They are still using the machine, and a run may not outlive

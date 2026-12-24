@@ -385,6 +385,7 @@ KEY_ENV_FOR = {
     "openrouter": "OPENROUTER_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
     "vercel": "AI_GATEWAY_API_KEY",
+    "opencode-go": "OPENCODE_API_KEY",
 }
 
 # Freefall.app: provider names in Settings -> brain vendor. Keys live in the
@@ -815,6 +816,7 @@ def cmd_doctor(args) -> int:
         "openrouter",
         "deepseek",
         "vercel",
+        "opencode-go",
         "openai-compatible",
         "typesafe",
         "deepgram",
@@ -930,6 +932,7 @@ async def _run_async(args, cfg: Config) -> int:
     from .telemetry import Telemetry
 
     live = bool(args.live)
+    indicator = _indicator(args)
     clock = SessionClock()
     out = Printer(clock)
     tele = Telemetry(cfg.runs_dir, clock)
@@ -953,9 +956,13 @@ async def _run_async(args, cfg: Config) -> int:
         decider=decider_spec,
         config={k: v for k, v in cfg.public_dict().items() if k not in {"key_envs", "base_urls"}},
     )
+    if hasattr(decider, "on_request"):
+        decider.on_request = lambda **fields: tele.event("decider_request", **fields)
 
     try:
         display = pick_display(cfg.display)
+        # On the screen the model looks at.
+        indicator.place(display.x + display.width_pt / 2, display.y + display.height_pt / 2)
         backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
     except Exception as exc:
         out(f"capture unavailable: {exc}")
@@ -996,7 +1003,7 @@ async def _run_async(args, cfg: Config) -> int:
         threshold=cfg.risk_threshold,
         timeout_s=cfg.risk_timeout_s,
         mode=cfg.risk_check,
-        confirm=terminal_confirm,
+        confirm=indicator.confirming(terminal_confirm),
         live=live,
         confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
         fast_path=cfg.risk_fast_path,
@@ -1033,6 +1040,9 @@ async def _run_async(args, cfg: Config) -> int:
             show_events=not args.quiet,
         ),
     )
+
+    if indicator.enabled:
+        brain.on_status = indicator.status
 
     monitor = None
     if not args.no_tap:
@@ -1096,6 +1106,7 @@ async def _run_async(args, cfg: Config) -> int:
         request = tasks.add(task_text, activate=True)
         brain.note_task_id = request.id
         out(f"task: {task_text}")
+        indicator.task(task_text)
         result = await brain.run(task_text)
     except KeyboardInterrupt:
         killswitch.trigger("Ctrl+C")
@@ -1113,6 +1124,8 @@ async def _run_async(args, cfg: Config) -> int:
             voice_task.cancel()
         await aclose_all()
 
+    said = brain.said[-1] if brain.said else ""
+    indicator.finish(result.status, (said if result.status == "asked" else "") or result.summary or result.error or "")
     if result.status == "unverified":
         out(
             f"result: unverified after {result.turns} turn(s), {result.commands} command(s); "
@@ -1137,15 +1150,22 @@ async def _run_async(args, cfg: Config) -> int:
     )
     print(f"log: {tele.path}")
     tele.close()
+    _print_run_tokens(tele.path)
     tasks.close()
     ok = {"done", "asked", "max_turns"} | ({"unverified"} if not live else set())  # dry-run cannot verify
     return 0 if result.status in ok else 1
 
 
+def _indicator(args):
+    from .indicator import Indicator
+
+    return getattr(args, "indicator", None) or Indicator()
+
+
 async def _voice_start(args, cfg: Config, decider, brain, out):
     """Start the voice pipeline; return the first utterance addressed to us
     (possibly a partial, before the user finished speaking)."""
-    from .audio import VoicePipeline, make_stt, mic_chunks, wav_chunks
+    from .audio import VoicePipeline, local_speech, make_stt, mic_chunks, wav_chunks
     from .audio.stt import missing_key
     from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
     from .audio.early import early_enabled
@@ -1169,6 +1189,7 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
             f"{KEY_ENV_FOR.get(vendor, 'an API key for ' + vendor)}, pick another --stt, or run freefall doctor."
         )
     first: asyncio.Future = asyncio.get_running_loop().create_future()
+    indicator = _indicator(args)
 
     def on_intent(text: str) -> None:
         out(f"voice intent: {text!r}")
@@ -1187,7 +1208,11 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         on_intent=on_intent,
         on_final=on_final,
         early=early_enabled(cfg),
+        on_state=indicator.voice if indicator.enabled else None,
+        on_audio=indicator.audio if indicator.enabled else None,
     )
+    if not args.voice_file and local_speech.is_local(cfg.stt):
+        local_speech.preload(cfg.stt)  # or the first request waits seconds for the model to load
     source = wav_chunks(args.voice_file, realtime=True) if args.voice_file else mic_chunks()
     out(f"voice: {'file ' + args.voice_file if args.voice_file else 'microphone'} -> VAD -> {stt.name}")
 
@@ -1295,16 +1320,64 @@ def cmd_run(args) -> int:
             if answer.strip() != "live":
                 print("aborted")
                 return 2
+    from .indicator import make_indicator
     from .safety.acting import AgentActing
 
+    args.indicator = make_indicator(args.show_indicator, live=bool(args.live), language=cfg.stt_language)
     try:
-        return asyncio.run(_run_async(args, cfg))
+        code = asyncio.run(_run_async(args, cfg))
+        if code:
+            args.indicator.finish("error")  # unless the run itself already said how it ended
+        return code
     except KeyboardInterrupt:
         print("\nstopped (Ctrl+C); held keys released")
+        args.indicator.finish("stopped")
         return 130
     except AgentActing as exc:
         print(f"refusing --live: {exc}", file=sys.stderr)
+        args.indicator.finish("error", str(exc))
         return 2
+    except BaseException:
+        args.indicator.finish("error")
+        raise
+    finally:
+        args.indicator.close()
+
+
+# ----------------------------------------------------------------------- stats
+def _print_run_tokens(path: Path | None) -> None:
+    from .stats import read_stats, run_line
+
+    try:
+        run = read_stats(path) if path else None
+    except Exception:  # the run is over: a summary must not change its exit code
+        return
+    if run and run.total.measured:
+        print(run_line(run))
+
+
+def cmd_stats(args) -> int:
+    from .stats import as_json, load, report
+
+    runs_dir = Path(_config_from_args(args).runs_dir)
+    if not runs_dir.is_dir():
+        print(f"no session logs: {runs_dir.absolute()} does not exist", file=sys.stderr)
+        return 1
+    since = time.time() - args.days * 86400 if args.days else 0.0
+    runs, bad = load(runs_dir, since)
+    for line in bad:
+        print(f"warning: skipped {line}", file=sys.stderr)
+    if args.json:
+        print(json.dumps(as_json(runs)))
+        return 0
+    if not runs:
+        print(f"no sessions with a model request in {runs_dir.absolute()}")
+        return 0
+    encoding = sys.stdout.encoding or "utf-8"
+    for line in [f"Logs: {runs_dir.absolute()}", "", *report(runs, args.last)]:
+        # A task in a language the console's code page lacks must still print.
+        print(line.encode(encoding, errors="replace").decode(encoding))
+    return 0
 
 
 # ---------------------------------------------------------------------- replay
@@ -1512,6 +1585,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--max-turns", type=int, help="turn limit (default: 10 with --live, 6 in dry-run)")
     r.add_argument("--fps", type=float)
     r.add_argument("--runs-dir")
+    r.add_argument(
+        "--indicator",
+        dest="show_indicator",
+        action=argparse.BooleanOptionalAction,
+        help="show what Freefall is doing in a small pill at the top of the screen (Windows; also FREEFALL_INDICATOR=1)",
+    )
     r.add_argument("--no-tap", action="store_true", help="disable the input monitor (dry-run only on Windows)")
     r.add_argument(
         "--no-confirm", action="store_true", help="never ask before sending, deleting, paying or entering credentials"
@@ -1539,6 +1618,14 @@ def build_parser() -> argparse.ArgumentParser:
     rp = sub.add_parser("replay", help="print a recorded run (JSONL) with its timing table")
     rp.add_argument("run", nargs="?", default="runs", help="run file or runs/ directory (latest)")
     rp.set_defaults(func=cmd_replay)
+
+    st = sub.add_parser("stats", help="tokens, turns and results over your recorded sessions (reads local logs only)")
+    st.add_argument("--config", help="TOML config path")
+    st.add_argument("--runs-dir", help="folder with the session logs (default: runs_dir from the config)")
+    st.add_argument("--days", type=float, help="only sessions started in the last N days")
+    st.add_argument("--last", type=int, default=20, help="how many sessions to list, 0 for all (default: 20)")
+    st.add_argument("--json", action="store_true", help="print everything as JSON")
+    st.set_defaults(func=cmd_stats)
 
     b = sub.add_parser("bench", help="measure capture and provider latency, or Live mode vs the planner (bench live)")
     common(b)

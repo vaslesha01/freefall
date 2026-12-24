@@ -87,6 +87,14 @@ class VoicePipeline:
     had_final_decision_failure: bool = field(default=False, init=False)
     on_intent: Callable[[str], Awaitable[None] | None] | None = None
     on_final: Callable[[str], Awaitable[None] | None] | None = None
+    # For a status display: on_state(speech | partial | transcribing | ignored |
+    # stt_error | idle, text), and every audio chunk as it arrives.
+    on_state: Callable[[str, str], None] | None = None
+    on_audio: Callable[[bytes], None] | None = None
+
+    def _state(self, kind: str, text: str = "") -> None:
+        if self.on_state is not None:
+            self.on_state(kind, text)
 
     async def _addressed(self, text: str, partial: bool = False) -> tuple[float | None, float]:
         """P(addressed to agent). For partials, batch `intent_complete` in the
@@ -136,6 +144,7 @@ class VoicePipeline:
             stt_ms = (time.perf_counter() - t0) * 1000
             ev = VoiceEvent("partial", text, time.monotonic() - start, stt_ms=stt_ms)
             self.events.append(ev)
+            self._state("partial", text)
             if self._fired or len(text.split()) < self.min_words_for_intent:
                 return
             p, dms = await self._addressed(text, partial=True)
@@ -159,13 +168,17 @@ class VoicePipeline:
                     await asyncio.gather(pending, return_exceptions=True)
                 pending = None
             current, early = early, None
+            self._state("transcribing")
             await self._final(pcm, rate, start, current)
+            self._state("idle")
             self._fired = False
 
         try:
             async for pcm, rate in chunks:
                 if vad is None:
                     vad = EnergyVAD(rate=rate)
+                if self.on_audio is not None:
+                    self.on_audio(pcm)
                 # Copy the utterance so far only when we can submit it.
                 partial_due = (
                     accept_partials
@@ -181,6 +194,7 @@ class VoicePipeline:
                             early = EarlyTranscriber(self.stt, rate, noise_db=vad.noise_db)
                         fed = True  # this chunk is the VAD's pre-roll, not the pause
                         accept_partials = True
+                        self._state("speech")
                         last_partial = time.monotonic()
                         self._fired = False
                     elif ev.kind == "speech":
@@ -225,6 +239,7 @@ class VoicePipeline:
             reason = stt_failure_reason(exc)
             self.stt_failures.append(reason)
             self.events.append(VoiceEvent("stt_error", reason, time.monotonic() - start))
+            self._state("stt_error", reason)
             return
         stt_ms = (time.perf_counter() - t0) * 1000
         if not text:
@@ -237,6 +252,8 @@ class VoicePipeline:
             self.had_final_decision_failure = True
         kind = "final" if (p is not None and p >= 0.5) else "ignored"
         self.events.append(VoiceEvent(kind, text, time.monotonic() - start, p, stt_ms, dms))
+        if kind == "ignored":
+            self._state("ignored", text)
         if kind == "final":
             if not self._fired:
                 self._fired = True

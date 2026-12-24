@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import httpx
 
+from ..usage import read_usage
 from .structured import answers, levels, validate
 
 
@@ -55,6 +56,8 @@ class JevDecider:
         # OpenRouter serves Jev as "typesafe/jev-x.y" on POST /decisions.
         self.openrouter = openrouter
         self.name = f"openrouter:{model}" if openrouter else f"typesafe:{model}"
+        # Called after every request, failed and cancelled ones too (session log).
+        self.on_request = None
 
     async def decide(self, questions, *, text="", images=(), state=None):
         if not questions:
@@ -89,14 +92,26 @@ class JevDecider:
         headers = {"Authorization": f"Bearer {key}"}
         if images and not self.openrouter:
             headers["TypeSafe-Danger-Zone-Images"] = "true"
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(
-                f"{self.base_url}/{path}",
-                json=body,
-                headers=headers,
-            )
-            response.raise_for_status()
-            return systemone_answers(questions, response.json(), self.name, start)
+        reply = None
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                response = await client.post(
+                    f"{self.base_url}/{path}",
+                    json=body,
+                    headers=headers,
+                )
+                response.raise_for_status()
+                reply = response.json()
+        finally:
+            if self.on_request:
+                self.on_request(
+                    backend=self.name,
+                    questions=[q.name for q in questions],
+                    ok=reply is not None,
+                    ms=round((perf_counter() - start) * 1000, 1),
+                    usage=read_usage(reply.get("usage")) if isinstance(reply, dict) else {},
+                )
+        return systemone_answers(questions, reply, self.name, start)
 
 
 def create(model, config):
