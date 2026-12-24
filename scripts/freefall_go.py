@@ -28,13 +28,20 @@ def harness_key(path: Path = CREDENTIALS) -> str:
     return found.group(2) if found else ""
 
 
-def main() -> int:
+def use_harness_key() -> str:
+    """Set the key for this process. Returns what is wrong, or ""."""
     if not os.environ.get("OPENCODE_API_KEY"):
         key = harness_key()
         if not key:
-            print(f"error: no {REF} in {CREDENTIALS}. Sign in to OpenCode Go in DeepSeek Harness.", file=sys.stderr)
-            return 2
+            return f"no {REF} in {CREDENTIALS}. Sign in to OpenCode Go in DeepSeek Harness."
         os.environ["OPENCODE_API_KEY"] = key
+    return ""
+
+
+def main() -> int:
+    if problem := use_harness_key():
+        print(f"error: {problem}", file=sys.stderr)
+        return 2
     os.environ.setdefault("FREEFALL_INDICATOR", "1")
     from freefall.cli import main as freefall
 

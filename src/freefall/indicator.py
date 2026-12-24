@@ -88,7 +88,7 @@ class Indicator:
 class WindowsIndicator(Indicator):
     enabled = True
 
-    def __init__(self, *, live: bool, ru: bool, command: list[str] | None = None):
+    def __init__(self, *, live: bool, ru: bool, window: bool = False, command: list[str] | None = None):
         self.live, self.ru = live, ru
         self._finished = False
         self._mic = ""
@@ -105,7 +105,7 @@ class WindowsIndicator(Indicator):
         )
         self._writer = threading.Thread(target=self._write, name="indicator", daemon=True)
         self._writer.start()
-        self._send(k="init", live=live, ru=ru)
+        self._send(k="init", live=live, ru=ru, window=window)
 
     def _send(self, **msg: Any) -> None:
         try:
@@ -183,14 +183,15 @@ class WindowsIndicator(Indicator):
         self._writer.join(timeout=1.0)
 
 
-def make_indicator(wanted: bool | None, *, live: bool, language: str | None) -> Indicator:
-    """`wanted` is the command-line flag; None follows FREEFALL_INDICATOR=1."""
+def make_indicator(wanted: bool | None, *, live: bool, language: str | None, window: bool = False) -> Indicator:
+    """`wanted` is the command-line flag; None follows FREEFALL_INDICATOR=1.
+    `window`: questions and errors open in a window, not in the terminal."""
     if wanted is None:
         wanted = os.environ.get(ENV, "").strip().lower() in {"1", "true", "yes", "on"}
     if not wanted or sys.platform != "win32":
         return Indicator()
     try:
-        return WindowsIndicator(live=live, ru=(language or "").lower().startswith("ru"))
+        return WindowsIndicator(live=live, ru=(language or "").lower().startswith("ru"), window=window)
     except OSError as exc:
         print(f"no on-screen indicator: {exc}", file=sys.stderr)
         return Indicator()

@@ -897,15 +897,18 @@ def cmd_doctor(args) -> int:
 
 
 # ------------------------------------------------------------------------- run
-def watch_user_input(brain, executor, loop):
+def watch_user_input(brain, executor, loop, prompt=None):
     """Connect the CLI input monitor to the brain. Returns the monitor's
     on_user_input hook: each event goes to brain.interrupt on the loop. A
     type line stops only on a takeover the brain did not ignore (not on the
     keys that answer a terminal confirmation, which the raw monitor count
-    would include)."""
+    would include). `prompt`: the window confirmations open in, if they do;
+    the mouse on its way to a button there is no takeover either."""
     executor.user_event_count = lambda: brain.takeovers
 
     def on_user_input(kind, keycode=None, at=None):
+        if prompt is not None and prompt.is_answer(kind):
+            return
         # `at`: when the monitor saw the key (UserInputMonitor.handle), else
         # now, on the monitor's thread. The loop may be busy and handle it
         # much later (Brain._answers_prompt).
@@ -933,6 +936,11 @@ async def _run_async(args, cfg: Config) -> int:
 
     live = bool(args.live)
     indicator = _indicator(args)
+    prompt = None
+    if getattr(args, "ask_in_window", False):
+        from .dialogs import WindowPrompt
+
+        prompt = WindowPrompt((cfg.stt_language or "").lower().startswith("ru"))
     clock = SessionClock()
     out = Printer(clock)
     tele = Telemetry(cfg.runs_dir, clock)
@@ -963,6 +971,8 @@ async def _run_async(args, cfg: Config) -> int:
         display = pick_display(cfg.display)
         # On the screen the model looks at.
         indicator.place(display.x + display.width_pt / 2, display.y + display.height_pt / 2)
+        if prompt:
+            prompt.place(display.x + display.width_pt / 2, display.y)
         backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
     except Exception as exc:
         out(f"capture unavailable: {exc}")
@@ -1003,7 +1013,7 @@ async def _run_async(args, cfg: Config) -> int:
         threshold=cfg.risk_threshold,
         timeout_s=cfg.risk_timeout_s,
         mode=cfg.risk_check,
-        confirm=indicator.confirming(terminal_confirm),
+        confirm=indicator.confirming(prompt.confirm if prompt else terminal_confirm),
         live=live,
         confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
         fast_path=cfg.risk_fast_path,
@@ -1045,17 +1055,26 @@ async def _run_async(args, cfg: Config) -> int:
         brain.on_status = indicator.status
 
     monitor = None
+    listening: asyncio.Future | None = None  # until a request was heard
+
+    def on_kill() -> None:
+        out("KILL SWITCH: Esc x2, stopping")
+        if listening is not None:
+            listening.cancel()
+
     if not args.no_tap:
         from .act.interrupt import UserInputMonitor
 
         loop = asyncio.get_running_loop()
-        on_user_input = watch_user_input(brain, executor, loop)
+        on_user_input = watch_user_input(brain, executor, loop, prompt)
         monitor = UserInputMonitor(
             killswitch,
             on_user_input=on_user_input if live else None,
-            on_kill=lambda: loop.call_soon_threadsafe(out, "KILL SWITCH: Esc x2, stopping"),
+            on_kill=lambda: loop.call_soon_threadsafe(on_kill),
         ).start()
         brain.user_idle = monitor.idle_for
+        if prompt:
+            prompt.stopped, prompt.idle_for = lambda: killswitch.stopped, monitor.idle_for
         if monitor.error:
             out(f"warning: {monitor.error}; Esc x2 and user-input interruption are OFF")
             if live:
@@ -1079,7 +1098,13 @@ async def _run_async(args, cfg: Config) -> int:
             from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
 
             try:
-                task_text = await _voice_start(args, cfg, decider, brain, out)
+                listening = asyncio.ensure_future(_voice_start(args, cfg, decider, brain, out))
+                task_text = await listening
+            except asyncio.CancelledError:
+                if not killswitch.stopped:
+                    raise
+                indicator.finish("stopped")
+                return 130
             except TranscriptionFailed as exc:
                 out(
                     f"speech-to-text failed: {exc}; check the speech-to-text service, its key and the network. Nothing to do"
@@ -1107,6 +1132,8 @@ async def _run_async(args, cfg: Config) -> int:
         brain.note_task_id = request.id
         out(f"task: {task_text}")
         indicator.task(task_text)
+        if prompt:
+            prompt.task = task_text
         result = await brain.run(task_text)
     except KeyboardInterrupt:
         killswitch.trigger("Ctrl+C")
@@ -1299,6 +1326,9 @@ def cmd_run(args) -> int:
         if sys.platform == "win32" and args.no_tap:
             print("Windows live input requires the Esc and user-input hooks. Remove --no-tap.")
             return 2
+    if args.ask_in_window and sys.platform != "win32":
+        print("error: --ask-in-window works on Windows only", file=sys.stderr)
+        return 2
     # Before the live confirmation and before capture starts.
     if not (args.voice or args.voice_file or (args.text or "").strip()):
         print("nothing to do: pass --text or --voice/--voice-file")
@@ -1323,7 +1353,9 @@ def cmd_run(args) -> int:
     from .indicator import make_indicator
     from .safety.acting import AgentActing
 
-    args.indicator = make_indicator(args.show_indicator, live=bool(args.live), language=cfg.stt_language)
+    args.indicator = make_indicator(
+        args.show_indicator, live=bool(args.live), language=cfg.stt_language, window=args.ask_in_window
+    )
     try:
         code = asyncio.run(_run_async(args, cfg))
         if code:
@@ -1590,6 +1622,9 @@ def build_parser() -> argparse.ArgumentParser:
         dest="show_indicator",
         action=argparse.BooleanOptionalAction,
         help="show what Freefall is doing in a small pill at the top of the screen (Windows; also FREEFALL_INDICATOR=1)",
+    )
+    r.add_argument(
+        "--ask-in-window", action="store_true", help="ask for confirmations in a window, not the terminal (Windows)"
     )
     r.add_argument("--no-tap", action="store_true", help="disable the input monitor (dry-run only on Windows)")
     r.add_argument(

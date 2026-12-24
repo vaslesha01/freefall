@@ -64,6 +64,8 @@ WORDS = {
     "muted": ("Check that it is on and selected in Windows", "Проверьте, что он включён и выбран в Windows"),
     "details": ("Details are in the terminal", "Подробности в терминале"),
     "terminal": ("Answer y or n in the terminal", "Ответьте y или n в терминале"),
+    "window_details": ("Details are in the window", "Подробности в окошке"),
+    "window": ("Answer in the window below", "Ответьте в окошке ниже"),
     "sec": ("s", "с"),
     "live": ("LIVE", "LIVE"),
     "plan": ("PLAN", "ПЛАН"),
@@ -89,6 +91,7 @@ class Model:
     def __init__(self) -> None:
         self.ru = False
         self.live = False
+        self.window = False  # questions open in a window, not the terminal
         self.mic = "off"  # off | on | silent
         self.voice = "idle"  # idle | speech | transcribing
         self.partial = ""
@@ -110,7 +113,7 @@ class Model:
     def apply(self, msg: dict, now: float) -> None:
         kind, text = msg.get("k"), str(msg.get("text") or "")
         if kind == "init":
-            self.ru, self.live = bool(msg.get("ru")), bool(msg.get("live"))
+            self.ru, self.live, self.window = bool(msg.get("ru")), bool(msg.get("live")), bool(msg.get("window"))
         elif kind == "mic":
             self.mic = msg["mic"]
             if self.mic == "on" and self.listening_since is None:
@@ -144,7 +147,7 @@ class Model:
         if self.final or self.off:
             name, text = self.final or ("stopped", "")
             icon, color, en, ru = FINAL[name]
-            text = text or (self.word("details") if name == "error" else "")
+            text = text or (self.word("window_details" if self.window else "details") if name == "error" else "")
             return View(icon, color, ru if self.ru else en, text, self.word("off"), GREY)
         hot = self.voice == "speech"
         mic = "hot" if hot else self.mic
@@ -160,7 +163,8 @@ class Model:
                 fresh = self.listening_since is not None and now - self.listening_since < HINT_S
                 state, detail = "listening", self.word("hint") if fresh else ""
         elif state == "waiting":
-            detail = f"{detail}\n{self.word('terminal')}" if detail else self.word("terminal")
+            how = self.word("window" if self.window else "terminal")
+            detail = f"{detail}\n{how}" if detail else how
         elif hot:
             detail = self.partial or self.word("hearing")
         elif state in ("thinking", "checking") and now < self.acted[1]:
