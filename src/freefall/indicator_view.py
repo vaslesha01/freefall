@@ -69,6 +69,8 @@ WORDS = {
     "sec": ("s", "с"),
     "live": ("LIVE", "LIVE"),
     "plan": ("PLAN", "ПЛАН"),
+    "esc1": ("Esc: stop", "Esc: стоп"),
+    "esc2": ("Esc twice: stop", "Esc дважды: стоп"),
     "off": ("OFF", "ВЫКЛЮЧЕН"),
 }
 
@@ -91,6 +93,7 @@ class Model:
     def __init__(self) -> None:
         self.ru = False
         self.live = False
+        self.esc = 2  # presses of Esc that stop it
         self.window = False  # questions open in a window, not the terminal
         self.mic = "off"  # off | on | silent
         self.voice = "idle"  # idle | speech | transcribing
@@ -114,6 +117,7 @@ class Model:
         kind, text = msg.get("k"), str(msg.get("text") or "")
         if kind == "init":
             self.ru, self.live, self.window = bool(msg.get("ru")), bool(msg.get("live")), bool(msg.get("window"))
+            self.esc = 1 if msg.get("esc") == 1 else 2
         elif kind == "mic":
             self.mic = msg["mic"]
             if self.mic == "on" and self.listening_since is None:
@@ -144,6 +148,8 @@ class Model:
 
     def view(self, now: float) -> View:
         badge, badge_color = (self.word("live"), RED) if self.live else (self.word("plan"), BLUE)
+        if self.live and self.task is not None:
+            badge = self.word(f"esc{self.esc}")  # while it works, how to stop it matters most
         if self.final or self.off:
             name, text = self.final or ("stopped", "")
             icon, color, en, ru = FINAL[name]

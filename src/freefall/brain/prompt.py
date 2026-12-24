@@ -37,6 +37,16 @@ _WINDOWS_SHORTCUTS = """- Press win to open Start, ctrl+l for the browser addres
 - Use ctrl+c and ctrl+v for the clipboard. press del removes the next character, press backspace the previous one.
 - In type "...", write each backslash of a path twice: type "C:\\\\Temp\\\\new.txt". A single \\n is a new line and \\t a tab.
 - Shift+Delete deletes files permanently and asks for confirmation. Never use destructive cmd or PowerShell commands."""
+_WINDOWS_START_LINE = "- Press win to open Start, ctrl+l for the browser address bar,"
+_WINDOWS_OPEN_LINES = """- To open an app or a website, write open "Name" (open "Notepad", open "https://example.com"). Windows is in {language} here: write the name the app has there, whatever language the user speaks. Never use Start or its search for that.
+- Press ctrl+l for the browser address bar,"""
+# With a table on Windows: how to work in an app seen for the first time.
+_WINDOWS_EXPLORE_LINES = """- The list shows what the app in front offers and what each control is set to (= "on", "selected", "open"). In an app you do not know, read it first: its tabs, modes, menus and toolbar tell what the app can do.
+- If what you need is not there, look where a person would: the app's menu button (Open Navigation, More, "..."), its menus and tabs, its Settings, its search box, or scroll. Press one, then read the new list.
+- If a step changed nothing, do not repeat it: try another control or the keyboard shortcut.
+"""
+_WINDOWS_OPEN_COMMAND = """open "Name"               (open an app by its name, or a website: open "https://example.com")
+"""
 _LINUX_SHORTCUTS = """- Press win (the Super key) to open the app search, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps.
 - On this computer ctrl is the shortcut key. win (also called cmd) is the Super key: press it alone, never in a shortcut.
 - Use app menus by keyboard, never by clicking the menu bar: press the item's shortcut (ctrl+o, ctrl+s), or press alt to reach the menu bar, then the arrow keys and return.
@@ -261,8 +271,12 @@ def system_prompt(
     app_client: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
+    windows_opens: str = "",
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
+
+    windows_opens: `open "Name"` works in this terminal run on Windows
+    (act/apps_windows.py): the language its app names are in.
 
     app_client: the Freefall app executes the lines (it has `open "Name"`):
     on macOS the prompt lists it and stops suggesting Spotlight.
@@ -286,6 +300,10 @@ def system_prompt(
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
         )
+    if windows_opens and not guide and platform == "windows":
+        prompt = prompt.replace(_WINDOWS_START_LINE, _WINDOWS_OPEN_LINES.format(language=windows_opens)).replace(
+            "wait MS ", _WINDOWS_OPEN_COMMAND + "wait MS ", 1
+        )
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")
     if space == "norm1000":
@@ -297,6 +315,8 @@ def system_prompt(
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
         return prompt + el + seen + _language_hint(language)
     el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
+    if elements and windows_opens and platform == "windows":
+        el += _WINDOWS_EXPLORE_LINES
     return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
 
 

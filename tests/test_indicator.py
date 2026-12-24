@@ -61,7 +61,7 @@ def test_a_dead_microphone_is_not_listening():
 
 def test_working_states_and_the_answer_countdown():
     m = model((0.0, MIC), (1.0, TASK), (1.0, state("thinking")))
-    assert (m.view(1.0).title, m.view(1.0).detail, m.view(1.0).badge) == ("Thinking", "open calc", "LIVE")
+    assert (m.view(1.0).title, m.view(1.0).detail, m.view(1.0).badge) == ("Thinking", "open calc", "Esc twice: stop")
     m.apply(state("acting", "Click: Save"), 2.0)
     assert (m.view(2.0).title, m.view(2.0).detail) == ("Acting", "Click: Save")
     m.apply(state("thinking"), 2.1)

@@ -31,6 +31,7 @@ from ..commands import (
     MAX_STROKES_PER_TURN,
     MUTATING,
     NORM1000,
+    POINTER,
     Command,
     LineParser,
     Rejected,
@@ -679,6 +680,9 @@ class Brain:
         # User takeovers that were not ignored: the CLI stops a type line
         # when this changes while it types (Executor.user_event_count).
         self.takeovers = 0
+        # This turn clicks, moves or drags: then the user's own mouse moving
+        # is a takeover. While it types or opens an app it is not.
+        self.uses_pointer = False
         self.task_from_partial = False
         self._done_summary: str | None = None
         self._last_dispatch_t: float | None = None
@@ -894,6 +898,8 @@ class Brain:
             return True
         if not self.cfg.guide and not self._releasing and (self._refused_turn or self._type_too_long(cmd)):
             return True  # a type line too long for this backend, and the rest of its turn
+        if not self.cfg.guide and not self._releasing and self._cannot_open(cmd):
+            return True
         return self.cfg.guide and cmd.verb not in GUIDE_VERBS
 
     def _lets_go(self, cmd: Command) -> bool:
@@ -910,6 +916,12 @@ class Brain:
         if cmd.verb != "type" or limit is None:
             return None
         return type_refusal(len(cmd.args.get("text", "")), limit)
+
+    def _cannot_open(self, cmd: Command) -> str | None:
+        """Why `open "Name"` cannot run here (no app has that name), else
+        None. Refused here, so the run goes on and the model corrects it."""
+        opener = getattr(self.executor, "opener", None)
+        return opener.problem(cmd.args["text"]) if opener is not None and cmd.verb == "open" else None
 
     def _not_run(self, cmd: Command) -> None:
         """A line that did not run (refused, skipped, denied or failed) was
@@ -935,6 +947,12 @@ class Brain:
                     self.feedback.append(f"{why} The rest of that turn was skipped.")
                     self.print(f"  REFUSED type of {n} characters: too long for one type line")
                     self._log("type_too_long", chars=n)
+                    self._finish_timing(timing)
+                    return
+                if (why := self._cannot_open(cmd)) is not None:
+                    self.confirmed.append(f"{cmd.as_written} (refused: {why})")
+                    self.feedback.append(f"{cmd.as_written} refused: {why}. The rest of that turn was skipped.")
+                    self.print(f"  REFUSED {cmd.raw}: {why}")
                     self._finish_timing(timing)
                     return
                 if self.cfg.private_drive:
@@ -1099,8 +1117,10 @@ class Brain:
 
     def client_focus(self) -> dict | None:
         """The element with keyboard focus as the client last reported it
-        (client.state `ax_focus`), as an element dict; None here."""
-        return None
+        (client.state `ax_focus`), as an element dict. Here: as Windows
+        reported it for this process's own table, else None."""
+        read = getattr(self.elements, "focus_now", None)
+        return read() if read is not None else None
 
     def _note_focus_moved(self) -> None:
         """A line that may have moved keyboard focus just ran: older focus
@@ -1888,7 +1908,10 @@ class Brain:
             if cmd.verb in draw.ALL_DRAW_VERBS:
                 self.draw_budget.release(cmd)  # not on screen: its kept slot is free
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
-            self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
+            if self.stops_on_refused_line and res.error.startswith("stale_target"):
+                self._refused_turn = True  # nothing was pressed: the next turn has a fresh list
+            else:
+                self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
         self._finish_timing(timing)
 
     def _stop_on_refused(self, cmd: Command, why: str) -> None:
@@ -2202,6 +2225,7 @@ class Brain:
             app_client=self.cfg.app_client,
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
+            windows_opens=getattr(getattr(self.executor, "opener", None), "language", ""),
         )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
@@ -2222,6 +2246,7 @@ class Brain:
         parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
         queue: asyncio.Queue = asyncio.Queue()
         n_cmds = 0
+        self.uses_pointer = self.gate.mouse_held()
         watchers: list[asyncio.Task] = []
 
         async def dispatcher() -> None:
@@ -2297,6 +2322,7 @@ class Brain:
                     line_done_t=now,
                 )
                 self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
+                self.uses_pointer = self.uses_pointer or p.verb in POINTER or p.args.get("key") == "mouse"
                 context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
                 plan = self._plan(p)
                 assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))

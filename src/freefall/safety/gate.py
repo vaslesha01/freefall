@@ -838,6 +838,7 @@ CLOSE_COMBOS = [{"cmd", "q"}, {"cmd", "w"}]
 # a tab or document, Ctrl+Q quits (Linux apps, Firefox, Chrome).
 WINDOWS_CLOSE_COMBOS = [{"option", "f4"}, {"control", "f4"}, {"control", "w"}, {"control", "q"}]
 CLOSE_REASON = "quits or closes"
+MULTILINE_REASON = "multiline text presses Return"
 
 
 # $'...' as bash reads it (ANSI-C quoting). One linear scan per string, no
@@ -2304,6 +2305,7 @@ class SafetyGate:
         decider: Decider | None = None,
         *,
         threshold: float = 0.6,
+        unclear_risk_threshold: float = 0.0,
         timeout_s: float = 2.5,
         mode: str = "mutating",
         levels: int = 5,
@@ -2319,6 +2321,7 @@ class SafetyGate:
         self.decider = decider
         self.fallback = LocalDecider()
         self.threshold = threshold
+        self.unclear_risk_threshold = unclear_risk_threshold
         self.timeout_s = timeout_s
         self.mode = mode
         self.levels = levels
@@ -2444,7 +2447,7 @@ class SafetyGate:
                 return v
             if has_line_break(text):
                 # Typing this presses Return mid-text in whatever app has focus.
-                return Verdict("confirm", "multiline text presses Return")
+                return Verdict("confirm", MULTILINE_REASON)
             mods = self.held_keys(held) & CHORD_MODIFIERS
             if mods:
                 # Under a held Cmd, Control or Option each typed character is
@@ -2698,6 +2701,8 @@ class SafetyGate:
         v = await self._checked(cmd, v, frame, context, under, targets, held, allow_fast, app)
         if unread and v.action != "deny":
             if v.action == "allow":
+                if unread is blind and self._low(v.risk, v.backend):
+                    return v
                 return Verdict("confirm", f"always asks: {unread}", v.risk, v.decision_ms, v.backend, force=True)
             return replace(v, force=True)
         return v
@@ -2727,17 +2732,37 @@ class SafetyGate:
                 return BREAK_UNREAD
         return ""
 
+    def _low(self, score: float | None, backend: str) -> bool:
+        """The user lets the decider settle lines the gate itself cannot tell
+        (config unclear_risk_threshold), and it scored this one below that.
+        The offline keyword check does not count."""
+        name = getattr(self.decider, "name", None)
+        return score is not None and score < self.unclear_risk_threshold and backend == name != "local"
+
+    def _unclear(self, v: Verdict | None) -> bool:
+        """A rule that asks because the line may do harm, not because it does:
+        text with a line break, closing a window or a tab."""
+        return (
+            self.unclear_risk_threshold > 0
+            and v is not None
+            and v.action == "confirm"
+            and (v.reason == MULTILINE_REASON or v.reason.startswith(CLOSE_REASON))
+        )
+
     async def _checked(self, cmd, v, frame, context, under, targets, held, allow_fast, app) -> Verdict:
         """The rules' verdict `v` (None: no rule matched) and the risk check."""
-        if v is None and self.needs_risk_check(cmd, held):
-            why = self.fast_allow(cmd, held) if allow_fast else None
+        unclear = v.reason if self._unclear(v) else ""
+        if unclear or v is None and self.needs_risk_check(cmd, held):
+            why = self.fast_allow(cmd, held) if allow_fast and not unclear else None
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
-            floor = self.floor(cmd, under, targets)
-            if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
+            floor, low = self.floor(cmd, under, targets), self._low(score, backend)
+            if unclear and not low:
+                floor = floor or unclear
+            if not floor and not low and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
                 floor = "the focused element is unknown"
-            if not floor and presses_return(cmd):
+            if not floor and not low and presses_return(cmd):
                 # A known text field with focus is no reason to trust the
                 # score: Return in a chat composer sends, and a low score let
                 # it run. It asks like unknown focus does, unless
@@ -2784,7 +2809,8 @@ class SafetyGate:
         # payments (`force`) ask; deny rules still hold.
         if v.action == "allow":
             again = self.rule_check(cmd)
-            if again is not None and again.action != "allow":
+            settled = self._unclear(again) and self._low(v.risk, v.backend)
+            if again is not None and again.action != "allow" and not settled:
                 v = Verdict(again.action, again.reason, v.risk, v.decision_ms, v.backend)
         line = self.line_check(cmd)
         if line is not None and v.action != "deny" and (line.action == "deny" or v.action == "allow"):

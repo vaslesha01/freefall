@@ -94,6 +94,8 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "allowed_deciders",
         "risk_check",
         "risk_threshold",
+        "unclear_risk_threshold",
+        "stop_presses",
         "risk_timeout_s",
         "risk_fast_path",
         "confirmations",
@@ -214,6 +216,15 @@ class Config:
 
     # safety
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation
+    # Lines the gate itself cannot tell always ask (0): Return, Space or a click
+    # with no known target, Return in a text field, text with a line break,
+    # closing a window or a tab. Above 0: they ask from this risk score on, and
+    # always when the decider gave none. Deleting, sending, paying, signing in
+    # and dangerous commands ask as before.
+    unclear_risk_threshold: float = 0.0
+    # How many presses of Esc stop `freefall run`: 2 (within a second) or 1.
+    # Lines the agent types itself never count.
+    stop_presses: int = 2
     risk_timeout_s: float = 2.5
     risk_check: str = "mutating"  # "mutating" | "off"
     # First tier of the risk check: `press #N` on, or `type #N` of one plain
@@ -593,6 +604,8 @@ def load_config(
         _app_provider(cfg, app_provider, "provider" in named)
         named.add("provider")
     cfg.named = frozenset(named)
+    if cfg.stop_presses not in (1, 2):
+        raise ConfigError("config 'stop_presses' must be 1 or 2")
     # Check the effective value so a valid override can replace a TOML nan or inf.
     for f in fields(cfg):
         value = getattr(cfg, f.name)

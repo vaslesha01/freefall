@@ -32,6 +32,8 @@ _FLAGS = 0x0008 | 0x0800 | 0x01000000
 _TOPMOST, _NOSIZE, _NOMOVE, _NOACTIVATE = -1, 0x1, 0x2, 0x10
 _EXCLUDE_FROM_CAPTURE = 0x11
 _GA_ROOT = 2
+_GWL_EXSTYLE, _WS_EX_NOACTIVATE = -20, 0x08000000
+_DWMWA_CLOAKED = 14
 TOP_GAP = 100  # below the pill, at 100% scaling
 
 _CALLBACK = ctypes.CFUNCTYPE(ctypes.c_long, w.HWND, w.UINT, w.WPARAM, w.LPARAM, ctypes.c_void_p)
@@ -85,6 +87,9 @@ def _user32():
         (u.GetAncestor, w.HWND, [w.HWND, w.UINT]),
         (u.GetCursorPos, w.BOOL, [ctypes.c_void_p]),
         (u.GetDpiForWindow, w.UINT, [w.HWND]),
+        (u.IsWindowVisible, w.BOOL, [w.HWND]),
+        (u.GetWindowLongPtrW, ctypes.c_ssize_t, [w.HWND, i]),
+        (u.SetWindowLongPtrW, ctypes.c_ssize_t, [w.HWND, i, ctypes.c_ssize_t]),
     ):
         f.restype, f.argtypes = res, args
     return u
@@ -99,12 +104,14 @@ def ask(
     check: str = "",
     timeout_s: float | None = None,
     at: tuple[int, int] | None = None,
+    activate: bool = True,
     closed: Callable[[], bool] = lambda: False,
     on_open: Callable[[int], None] = lambda hwnd: None,
 ) -> tuple[int | None, bool]:
     """Show the question and wait. Returns the button's index, or None when it
     was closed, timed out or `closed()` turned true, and the check box. `at` is
-    the middle of the top edge of the screen to open it on."""
+    the middle of the top edge of the screen to open it on. `activate=False`:
+    a click on it leaves the focus where it is, so a menu that was open stays."""
     from ._win32 import ensure_dpi_aware
 
     ensure_dpi_aware()
@@ -115,6 +122,9 @@ def ask(
     def on_event(hwnd, event, wparam, lparam, data):
         if event == _CREATED:
             on_open(hwnd)
+            if not activate:
+                style = u.GetWindowLongPtrW(hwnd, _GWL_EXSTYLE)
+                u.SetWindowLongPtrW(hwnd, _GWL_EXSTYLE, style | _WS_EX_NOACTIVATE)
             u.SetWindowDisplayAffinity(hwnd, _EXCLUDE_FROM_CAPTURE)
             x = y = 0
             flags = _NOSIZE | _NOACTIVATE
@@ -217,6 +227,7 @@ class WindowPrompt:
                 default=1,
                 timeout_s=CONFIRM_S,
                 at=self.at,
+                activate=False,
                 closed=lambda: cancelled or self.stopped(),
                 on_open=opened,
             )
@@ -229,7 +240,7 @@ class WindowPrompt:
             while self.idle_for() < SETTLE_S and time.monotonic() < until and not (cancelled or self.stopped()):
                 time.sleep(0.05)
             # Keys go to the window in front: only to the one it was asked for.
-            return cmd.verb not in KEY_VERBS or _front() == front
+            return cmd.verb not in KEY_VERBS or front is not None and _front() == front
 
         self._busy = True
         try:
@@ -242,4 +253,13 @@ class WindowPrompt:
 
 
 def _front() -> int | None:
-    return _user32().GetForegroundWindow() if sys.platform == "win32" else None
+    """The window keys go to, or None. A menu that closed can stay in front
+    unseen (Start does): keys sent then reach nobody, or the wrong app."""
+    if sys.platform != "win32":
+        return None
+    u, cloaked = _user32(), w.DWORD()
+    hwnd = u.GetForegroundWindow()
+    if not hwnd or not u.IsWindowVisible(hwnd):
+        return None
+    ctypes.windll.dwmapi.DwmGetWindowAttribute(w.HWND(hwnd), _DWMWA_CLOAKED, ctypes.byref(cloaked), 4)
+    return None if cloaked.value else hwnd

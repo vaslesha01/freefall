@@ -28,9 +28,9 @@ TEXT = {
     "start": ("Let Freefall use the mouse and keyboard?", "Разрешить Freefall управлять мышью и клавиатурой?"),
     "start_more": (
         "It will click and type on this computer to do what you say, and asks first before risky actions. "
-        "Press Esc twice to stop it.\n\nIn plan mode it only shows what it would do.",
+        "Press Esc{} to stop it.\n\nIn plan mode it only shows what it would do.",
         "Он будет сам нажимать и печатать, выполняя то, что вы скажете. Перед опасными действиями спросит. "
-        "Остановить: дважды Esc.\n\nВ режиме плана он только показывает, что сделал бы.",
+        "Остановить: Esc{}.\n\nВ режиме плана он только показывает, что сделал бы.",
     ),
     "live": ("Yes, for real", "Да, по-настоящему"),
     "plan": ("Plan only", "Только план"),
@@ -117,12 +117,14 @@ def main(log: Path, load_key=lambda: "", run=None) -> int:
     from .config import load_config
 
     try:
-        ru = (load_config().stt_language or "").lower().startswith("ru")
+        cfg = load_config()
+        ru, once = (cfg.stt_language or "").lower().startswith("ru"), cfg.stop_presses == 1
     except Exception:
-        ru = True  # the run itself reports what is wrong with the settings
+        ru, once = True, False  # the run itself reports what is wrong with the settings
 
     def t(key: str) -> str:
-        return TEXT[key][ru]
+        text = TEXT[key][ru]
+        return text.format("" if once else (" twice", " дважды")[ru]) if key == "start_more" else text
 
     one = OneAtATime()
     if not one.first:

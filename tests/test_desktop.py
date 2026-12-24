@@ -154,7 +154,7 @@ def icon(monkeypatch, tmp_path):
     monkeypatch.setenv("FREEFALL_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(desktop, "OneAtATime", One)
     monkeypatch.setattr(desktop, "ask", ask)
-    monkeypatch.setattr("freefall.config.load_config", lambda: SimpleNamespace(stt_language="ru"))
+    monkeypatch.setattr("freefall.config.load_config", lambda: SimpleNamespace(stt_language="ru", stop_presses=2))
     monkeypatch.setattr(desktop.os, "startfile", lambda p: box.asked.append(("opened", p, {})))
     out, err = sys.stdout, sys.stderr
     box.start = lambda key="": desktop.main(tmp_path / "runs" / "desktop.log", lambda: key, run)

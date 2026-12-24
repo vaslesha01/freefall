@@ -1,4 +1,5 @@
-"""Kill switch: Esc twice within 1 s stops everything. Pure logic + flag."""
+"""Kill switch: Esc twice within 1 s stops everything (or once: config
+stop_presses). Pure logic + flag."""
 
 from __future__ import annotations
 
@@ -6,7 +7,8 @@ import threading
 
 
 class KillSwitch:
-    def __init__(self, window_s: float = 1.0):
+    def __init__(self, window_s: float = 1.0, presses: int = 2):
+        self.presses = presses
         self.window_s = window_s
         self._last_esc: float | None = None
         self._stopped = threading.Event()
@@ -14,6 +16,9 @@ class KillSwitch:
 
     def on_escape(self, t: float) -> bool:
         """Feed an Esc key-down at time t (seconds). True if this triggers the stop."""
+        if self.presses == 1:
+            self.trigger("Esc pressed")
+            return True
         if self._last_esc is not None and 0 <= t - self._last_esc <= self.window_s:
             self.trigger("Esc pressed twice")
             self._last_esc = None

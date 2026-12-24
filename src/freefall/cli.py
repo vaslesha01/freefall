@@ -909,6 +909,8 @@ def watch_user_input(brain, executor, loop, prompt=None):
     def on_user_input(kind, keycode=None, at=None):
         if prompt is not None and prompt.is_answer(kind):
             return
+        if kind == "mouse_move" and not getattr(brain, "uses_pointer", True):
+            return
         # `at`: when the monitor saw the key (UserInputMonitor.handle), else
         # now, on the monitor's thread. The loop may be busy and handle it
         # much later (Brain._answers_prompt).
@@ -978,9 +980,15 @@ async def _run_async(args, cfg: Config) -> int:
         out(f"capture unavailable: {exc}")
         tele.close()
         return 2
-    killswitch = KillSwitch()
+    killswitch = KillSwitch(presses=cfg.stop_presses)
+    esc = "Esc" if cfg.stop_presses == 1 else "Esc x2"
     exec_backend = make_input_backend(live)
     executor = Executor(exec_backend, clock, killswitch, live=live)
+    if sys.platform == "win32":
+        from .act.apps_windows import Apps
+
+        executor.opener = Apps()
+        executor.opener.stopped = lambda: killswitch.stopped
     call_soon = asyncio.get_running_loop().call_soon_threadsafe
 
     def capture_lost() -> None:
@@ -1006,11 +1014,27 @@ async def _run_async(args, cfg: Config) -> int:
         f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
         f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated"
     )
+    elements = None
+    if sys.platform == "win32" and live:
+        from .act.elements_windows import WindowsElements
+
+        def follow(centre: tuple[float, float]) -> None:
+            """Look at the display an app opened on, unless the user chose one."""
+            from .capture.displays import list_displays
+
+            for d in list_displays() if cfg.display == 0 else ():
+                if d.x <= centre[0] < d.x + d.width_pt and d.y <= centre[1] < d.y + d.height_pt:
+                    capturer.display = d
+
+        executor.opener.on_window = follow
+        elements = executor.elements = WindowsElements(ring, asyncio.get_running_loop())
+        capturer.on_frame = elements.on_frame
     capturer.start()
 
     gate = SafetyGate(
         decider,
         threshold=cfg.risk_threshold,
+        unclear_risk_threshold=cfg.unclear_risk_threshold,
         timeout_s=cfg.risk_timeout_s,
         mode=cfg.risk_check,
         confirm=indicator.confirming(prompt.confirm if prompt else terminal_confirm),
@@ -1035,6 +1059,7 @@ async def _run_async(args, cfg: Config) -> int:
         printer=out,
         cursor=cursor_position,
         ax_chain=None if sys.platform == "win32" else element_chain,
+        elements=elements,
         # Keyboard lines after a terminal confirmation go back to the target
         # app first (issue #236). Live only: dry-run never asks.
         front_app=make_front_app() if live else None,
@@ -1051,6 +1076,8 @@ async def _run_async(args, cfg: Config) -> int:
         ),
     )
 
+    if elements is not None:
+        elements.moved_t = lambda: brain._focus_moved_t
     if indicator.enabled:
         brain.on_status = indicator.status
 
@@ -1058,7 +1085,7 @@ async def _run_async(args, cfg: Config) -> int:
     listening: asyncio.Future | None = None  # until a request was heard
 
     def on_kill() -> None:
-        out("KILL SWITCH: Esc x2, stopping")
+        out(f"KILL SWITCH: {esc}, stopping")
         if listening is not None:
             listening.cancel()
 
@@ -1076,7 +1103,7 @@ async def _run_async(args, cfg: Config) -> int:
         if prompt:
             prompt.stopped, prompt.idle_for = lambda: killswitch.stopped, monitor.idle_for
         if monitor.error:
-            out(f"warning: {monitor.error}; Esc x2 and user-input interruption are OFF")
+            out(f"warning: {monitor.error}; {esc} and user-input interruption are OFF")
             if live:
                 out("refusing --live without the input monitor")
                 monitor.stop()
@@ -1087,7 +1114,7 @@ async def _run_async(args, cfg: Config) -> int:
                 return 2
         else:
             out(
-                "input tap on: Esc twice within 1 s stops everything"
+                f"input tap on: {'Esc' if cfg.stop_presses == 1 else 'Esc twice within 1 s'} stops everything"
                 + ("; your input pauses the agent" if live else "")
             )
 
@@ -1145,6 +1172,8 @@ async def _run_async(args, cfg: Config) -> int:
     finally:
         executor.release_all()
         capturer.stop()
+        if elements is not None:
+            elements.close()
         if monitor:
             monitor.stop()
         if voice_task:
@@ -1336,7 +1365,10 @@ def cmd_run(args) -> int:
     if args.live:
         cfg.dry_run = False
         if not args.yes_live:
-            print("LIVE mode moves your mouse and types on this computer. Esc twice stops it.")
+            print(
+                "LIVE mode moves your mouse and types on this computer. "
+                f"Esc{'' if cfg.stop_presses == 1 else ' twice'} stops it."
+            )
             from .safety.terminal import ask_line
 
             try:
@@ -1354,7 +1386,11 @@ def cmd_run(args) -> int:
     from .safety.acting import AgentActing
 
     args.indicator = make_indicator(
-        args.show_indicator, live=bool(args.live), language=cfg.stt_language, window=args.ask_in_window
+        args.show_indicator,
+        live=bool(args.live),
+        language=cfg.stt_language,
+        window=args.ask_in_window,
+        esc=cfg.stop_presses,
     )
     try:
         code = asyncio.run(_run_async(args, cfg))

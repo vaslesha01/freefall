@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from ..clock import SessionClock
-from ..commands import ELEMENT_VERBS, Command
+from ..commands import ELEMENT_VERBS, Command, parse_line
 from ..safety.killswitch import KillSwitch
 from ..types import Frame
 from .events import HeldState, OSEvent, plan_events, release_all
@@ -49,6 +49,8 @@ class Executor:
         self.clock = clock
         self.killswitch = killswitch or KillSwitch()
         self.live = live
+        self.elements = None  # the element table read here (act/elements_windows.py); set by the CLI
+        self.opener = None  # opens apps and links by name (act/apps_windows.py); set by the CLI
         self.user_event_count: Callable[[], int] | None = None
         self.held = HeldState()
         # Where the last posted pointer event went, and where the held mouse
@@ -58,13 +60,24 @@ class Executor:
 
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
+        if cmd.verb in ELEMENT_VERBS and self.elements is not None and self.live:
+            return await self._element(cmd, frame, res)
         if cmd.verb in ELEMENT_VERBS:
             # Only a client that sent the element table can act on its ids.
             res.error = "element commands need a client with an element table"
             return res
         if cmd.verb == "open" and self.live:
-            # Opening apps and folders is done by the Freefall app client.
-            res.error = "open needs the Freefall app client"
+            if self.opener is None:
+                # Opening apps and folders is done by the Freefall app client.
+                res.error = "open needs the Freefall app client"
+            elif self.killswitch.stopped:
+                res.error = "stopped by kill switch"
+            else:
+                try:
+                    res.opened_kind, res.opened_app = await asyncio.to_thread(self.opener.open, cmd.args["text"])
+                    res.posted_t, res.injected = self.clock.now(), True
+                except (OSError, ValueError) as exc:
+                    res.error = str(exc)
             return res
         if cmd.verb == "copy" and self.live:
             res.error = "copy needs the Freefall app client"
@@ -96,6 +109,31 @@ class Executor:
             self.release_all()
         res.posted_t = self.clock.now()
         res.injected = self.live and res.error is None
+        return res
+
+    async def _element(self, cmd: Command, frame: Frame | None, res: ExecResult) -> ExecResult:
+        """An element line through Windows itself: the control's own action, or
+        a click on its centre when it has none; then the keys of a `type`."""
+        a, el = cmd.args, cmd.args["element"]
+        if self.killswitch.stopped:
+            res.error = "stopped by kill switch"
+            return res
+        try:
+            done = await asyncio.to_thread(self.elements.act, a["table"], a["el"], el, cmd.verb == "el_press")
+        except ValueError as exc:
+            res.error = str(exc)
+            return res
+        lines = [] if done else [f"click {el['x'] + el['w'] // 2} {el['y'] + el['h'] // 2}"]
+        inner = [parse_line(line) for line in lines]
+        if cmd.verb == "el_type":
+            inner.append(Command("type", {"text": a["text"]}, cmd.raw, cmd.index))
+        for step in inner:
+            part = await self.execute(step, frame)
+            res.events += part.events
+            if part.error:
+                res.error = part.error
+                return res
+        res.posted_t, res.injected = self.clock.now(), True
         return res
 
     async def _post_events(self, res: ExecResult) -> None:
