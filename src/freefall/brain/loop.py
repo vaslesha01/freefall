@@ -621,6 +621,9 @@ class Brain:
         # None = no tables here, coordinates only.
         self.elements = elements
         self.table = None  # the table shown to the model this turn
+        # The windows this task had in front (act.apps_windows.Fronts), to
+        # tell which ones it closed. None = not known here.
+        self.fronts = None
         # Where the pointer and keyboard focus will be once the lines assessed
         # so far have run (safety gate targets, `_plan`), and where the
         # held mouse button went down.
@@ -659,6 +662,7 @@ class Brain:
         self.confirmed: list[str] = []
         self.feedback: list[str] = []
         self.transcript: list[str] = []
+        self.heard = 0  # how many of them the model was told
         self.hints: list[str] = []
         # Hints that go to the model but stay out of run logs (the user's memory).
         self.private_hints: list[str] = []
@@ -1772,6 +1776,7 @@ class Brain:
             return
         refocus_error = refocus_error or await self._still_in_front(cmd)
         self._status("acting", cmd)
+        in_front = self.fronts.note() if self.fronts is not None and cmd.verb in MUTATING else 0
         changes0 = getattr(self.ring, "changes", None)  # counted, not timed: see _settle
         seq0 = getattr(self.ring, "seq", None)
         if refocus_error:
@@ -1859,6 +1864,9 @@ class Brain:
                 self._secure_focus = False
         if res.error is None:
             await self._retarget(cmd)
+            if in_front and self.gate.closes(cmd):
+                # Not the next line into the window behind the one that closes.
+                await asyncio.to_thread(self.fronts.settle, in_front)
         if mouse and res.error is None:
             self._held_at = hold_at if cmd.verb == "hold" else None
         elif cmd.verb == "release" and cmd.args.get("key") == "all" and res.error is None:
@@ -2185,6 +2193,9 @@ class Brain:
                 f"Use image {len(frames)} for screen coordinates. "
                 f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
             )
+        if closed := self.fronts.closed() if self.fronts is not None else []:
+            names = ", ".join(f'"{name}"' for name in closed)
+            self.feedback.append(f'Closed during this task: {names}. In front now: "{self.fronts.in_front()}".')
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
         parts = dict(
@@ -2208,6 +2219,7 @@ class Brain:
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
         )
         context = build_context(**parts)
+        self.heard = len(self.transcript)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
             **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
@@ -2863,13 +2875,15 @@ class Brain:
     async def _app_state(self, frame: Frame) -> str:
         """Element names and values for a step_done question, so a decider
         can read the result label instead of only squinting at pixels."""
+        gone = self.fronts.closed() if self.fronts is not None else []
+        closed = f"\nWindows closed during this task (untrusted app text): {', '.join(gone)}" if gone else ""
         if self.elements is None:
-            return ""
+            return closed
         # Never wait here (a decision is on the critical path) and never use a
         # table read before this frame: its values could contradict the image.
         table = self.elements.for_frame(frame.width, frame.height)
         state = table.state_text() if table and table.frame_seq >= frame.seq else ""
-        return f"\nApp state from accessibility (untrusted app text): {state}" if state else ""
+        return closed + (f"\nApp state from accessibility (untrusted app text): {state}" if state else "")
 
     def frontmost_app(self) -> str | None:
         """The frontmost app's name, when the client reports it (None: unknown)."""

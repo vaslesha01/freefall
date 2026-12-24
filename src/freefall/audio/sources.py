@@ -7,6 +7,7 @@ import array
 import asyncio
 import os
 import wave
+from contextlib import aclosing
 from pathlib import Path
 from time import monotonic
 from typing import AsyncIterator
@@ -102,8 +103,11 @@ async def wav_chunks(
         yield pcm[i : i + step], rate
 
 
-async def mic_chunks(rate: int = 16000, chunk_ms: int = CHUNK_MS) -> AsyncIterator[tuple[bytes, int]]:
-    """Live microphone via sounddevice (pip install 'freefall[voice]')."""
+async def mic_chunks(
+    rate: int = 16000, chunk_ms: int = CHUNK_MS, stall_s: float | None = None
+) -> AsyncIterator[tuple[bytes, int]]:
+    """Live microphone via sounddevice (pip install 'freefall[voice]').
+    `stall_s`: an error when it sends nothing for that long (unplugged, sleep)."""
     try:
         import sounddevice as sd
     except ImportError as exc:  # pragma: no cover - optional
@@ -117,4 +121,48 @@ async def mic_chunks(rate: int = 16000, chunk_ms: int = CHUNK_MS) -> AsyncIterat
     blocksize = rate * chunk_ms // 1000
     with sd.RawInputStream(samplerate=rate, channels=1, dtype="int16", blocksize=blocksize, callback=cb):
         while True:
-            yield await q.get(), rate
+            if stall_s is not None and q.empty():
+                try:
+                    async with asyncio.timeout(stall_s):
+                        chunk = await q.get()
+                except TimeoutError:
+                    raise RuntimeError("the microphone sends nothing any more") from None
+                yield chunk, rate
+            else:
+                yield await q.get(), rate
+
+
+def _find_devices_again() -> None:
+    """PortAudio lists the devices once: after a headset came back, only a restart sees it."""
+    import sounddevice as sd
+
+    sd._terminate()
+    sd._initialize()
+
+
+async def steady_mic(
+    out, *, tries: int = 20, pause_s: float = 3.0, stall_s: float = 3.0, mic=mic_chunks, again=_find_devices_again
+) -> AsyncIterator[tuple[bytes, int]]:
+    """The microphone of a session that runs for hours: opened again when it
+    goes away. One that never worked is an error at once."""
+    worked, failed = False, 0
+    while True:
+        try:
+            async with aclosing(mic(stall_s=stall_s)) as chunks:
+                async for chunk in chunks:
+                    if failed:
+                        out("the microphone is back")
+                    worked, failed = True, 0
+                    yield chunk
+            return
+        except Exception as exc:
+            failed += 1
+            if not worked or failed > tries:
+                raise
+            if failed == 1:
+                out(f"microphone lost ({exc}), trying to open it again")
+        await asyncio.sleep(pause_s)
+        try:
+            again()
+        except Exception:
+            pass  # the next try to open it says what is wrong

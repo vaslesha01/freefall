@@ -43,6 +43,11 @@ class FrameRing:
             waiters = self._take_waiters()
         self._wake(waiters)
 
+    def clear(self) -> None:
+        """Forget the frames. `seq` and `changes` go on counting."""
+        with self._lock:
+            self._frames.clear()
+
     def _take_waiters(self) -> set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]:
         # Under the lock. Coalesce a burst until each reader has rescanned the ring.
         waiters, self._waiters = self._waiters, set()

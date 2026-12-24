@@ -200,6 +200,7 @@ class WindowPrompt:
 
     def _text(self, cmd: Command, reason: str) -> str:
         from .indicator import describe
+        from .safety.gate import CLOSE_REASON, NEXT_WINDOW_REASON
 
         exact = describe_command(cmd)
         if len(exact) > MAX_TEXT:
@@ -207,6 +208,10 @@ class WindowPrompt:
             exact = exact[:MAX_TEXT] + (f"… (ещё {more} симв.)" if self.ru else f"… ({more} more characters)")
         if self.ru and (risk := re.fullmatch(r"risk ([\d.]+) >= ([\d.]+)", reason)):
             reason = f"может быть опасно, риск {risk[1]} из 1"
+        elif self.ru and reason.startswith(NEXT_WINDOW_REASON):
+            reason = "закроется ещё одно окно" + reason.removeprefix(NEXT_WINDOW_REASON)
+        elif self.ru and reason.startswith(CLOSE_REASON):
+            reason = "закроет окно, вкладку или программу"
         rows = [f"{describe(cmd, self.ru)}: {exact}", f"{'Причина' if self.ru else 'Why'}: {reason}"]
         if self.task:
             rows.insert(0, f"{'Ваша задача' if self.ru else 'Your task'}: {self.task[:200]}")

@@ -7,11 +7,13 @@ import asyncio
 import errno
 import json
 import os
+import re
 import shutil
 import socket
 import sys
 import textwrap
 import time
+import traceback
 from contextlib import aclosing
 from pathlib import Path
 from typing import TextIO
@@ -923,9 +925,10 @@ async def _run_async(args, cfg: Config) -> int:
     from .act.backend import make_input_backend
     from .act.executor import Executor
     from .brain import Brain, BrainConfig, Printer, timing_table
+    from .brain.loop import RunResult
     from .capture.backends import make_backend
     from .capture.capturer import Capturer
-    from .capture.displays import cursor_position, pick_display
+    from .capture.displays import cursor_position, display_at, pick_display
     from .capture.gate import ChangeGate
     from .capture.ring import FrameRing
     from .clock import SessionClock
@@ -943,6 +946,7 @@ async def _run_async(args, cfg: Config) -> int:
         from .dialogs import WindowPrompt
 
         prompt = WindowPrompt((cfg.stt_language or "").lower().startswith("ru"))
+    keep = bool(getattr(args, "keep_listening", False) and args.voice)
     clock = SessionClock()
     out = Printer(clock)
     tele = Telemetry(cfg.runs_dir, clock)
@@ -958,23 +962,38 @@ async def _run_async(args, cfg: Config) -> int:
         decider_spec = "local"
     decider = get_decider(decider_spec, cfg)
     out(f"provider={provider.name} decider={getattr(decider, 'name', decider_spec)}")
-    tele.event(
-        "session",
-        version=__version__,
-        live=live,
-        provider=provider.name,
-        decider=decider_spec,
-        config={k: v for k, v in cfg.public_dict().items() if k not in {"key_envs", "base_urls"}},
-    )
+
+    def start_log() -> None:
+        tele.event(
+            "session",
+            version=__version__,
+            live=live,
+            provider=provider.name,
+            decider=decider_spec,
+            config={k: v for k, v in cfg.public_dict().items() if k not in {"key_envs", "base_urls"}},
+        )
+
+    start_log()
     if hasattr(decider, "on_request"):
         decider.on_request = lambda **fields: tele.event("decider_request", **fields)
 
-    try:
-        display = pick_display(cfg.display)
-        # On the screen the model looks at.
-        indicator.place(display.x + display.width_pt / 2, display.y + display.height_pt / 2)
+    def look_at():
+        """The display the model looks at; the pill and the questions open there."""
+        d = pick_display(cfg.display)
+        if keep and cfg.display == 0 and sys.platform == "win32":
+            # Keys and the list of controls belong to the window in front. The
+            # mouse can rest on another display: "close it" then hit a window
+            # the model could not see.
+            from .act.apps_windows import working_at
+
+            d = (at := working_at()) and display_at(*at) or d
+        indicator.place(d.x + d.width_pt / 2, d.y + d.height_pt / 2)
         if prompt:
-            prompt.place(display.x + display.width_pt / 2, display.y)
+            prompt.place(d.x + d.width_pt / 2, d.y)
+        return d
+
+    try:
+        display = look_at()
         backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
     except Exception as exc:
         out(f"capture unavailable: {exc}")
@@ -1029,57 +1048,68 @@ async def _run_async(args, cfg: Config) -> int:
         executor.opener.on_window = follow
         elements = executor.elements = WindowsElements(ring, asyncio.get_running_loop())
         capturer.on_frame = elements.on_frame
+    if keep:
+        capturer.pause()  # until something is asked for
     capturer.start()
 
-    gate = SafetyGate(
-        decider,
-        threshold=cfg.risk_threshold,
-        unclear_risk_threshold=cfg.unclear_risk_threshold,
-        timeout_s=cfg.risk_timeout_s,
-        mode=cfg.risk_check,
-        confirm=indicator.confirming(prompt.confirm if prompt else terminal_confirm),
-        live=live,
-        confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
-        fast_path=cfg.risk_fast_path,
-    )
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
     from .act.ax import element_chain
     from .act.focus import make_front_app
 
-    brain = Brain(
-        provider=provider,
-        decider=decider,
-        ring=ring,
-        executor=executor,
-        gate=gate,
-        clock=clock,
-        telemetry=tele,
-        tasks=tasks,
-        killswitch=killswitch,
-        printer=out,
-        cursor=cursor_position,
-        ax_chain=None if sys.platform == "win32" else element_chain,
-        elements=elements,
-        # Keyboard lines after a terminal confirmation go back to the target
-        # app first (issue #236). Live only: dry-run never asks.
-        front_app=make_front_app() if live else None,
-        config=BrainConfig(
-            max_turns=cfg.turns_for("drive" if live else "dry-run"),
-            max_seconds=cfg.max_seconds,
-            max_tokens=cfg.max_tokens,
-            frames_per_turn=cfg.frames_per_turn,
-            app_response_timeout_s=cfg.app_response_timeout_s,
-            coordinate_space=cfg.coordinate_space,
-            language=cfg.stt_language,
-            dry_run=not live,
-            show_events=not args.quiet,
-        ),
-    )
+    def new_brain() -> Brain:
+        """A gate and a brain for one task."""
+        gate = SafetyGate(
+            decider,
+            threshold=cfg.risk_threshold,
+            unclear_risk_threshold=cfg.unclear_risk_threshold,
+            timeout_s=cfg.risk_timeout_s,
+            mode=cfg.risk_check,
+            confirm=indicator.confirming(prompt.confirm if prompt else terminal_confirm),
+            live=live,
+            confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
+            fast_path=cfg.risk_fast_path,
+        )
+        b = Brain(
+            provider=provider,
+            decider=decider,
+            ring=ring,
+            executor=executor,
+            gate=gate,
+            clock=clock,
+            telemetry=tele,
+            tasks=tasks,
+            killswitch=killswitch,
+            printer=out,
+            cursor=cursor_position,
+            ax_chain=None if sys.platform == "win32" else element_chain,
+            elements=elements,
+            # Keyboard lines after a terminal confirmation go back to the target
+            # app first (issue #236). Live only: dry-run never asks.
+            front_app=make_front_app() if live else None,
+            config=BrainConfig(
+                max_turns=cfg.turns_for("drive" if live else "dry-run"),
+                max_seconds=cfg.max_seconds,
+                max_tokens=cfg.max_tokens,
+                frames_per_turn=cfg.frames_per_turn,
+                app_response_timeout_s=cfg.app_response_timeout_s,
+                coordinate_space=cfg.coordinate_space,
+                language=cfg.stt_language,
+                dry_run=not live,
+                show_events=not args.quiet,
+            ),
+        )
+        if indicator.enabled:
+            b.on_status = indicator.status
+        if elements is not None:
+            from .act.apps_windows import Fronts
 
+            b.fronts = Fronts(executor.opener.windows)
+            gate.next_window = b.fronts.next_one
+        return b
+
+    brain = new_brain()
     if elements is not None:
         elements.moved_t = lambda: brain._focus_moved_t
-    if indicator.enabled:
-        brain.on_status = indicator.status
 
     monitor = None
     listening: asyncio.Future | None = None  # until a request was heard
@@ -1089,7 +1119,11 @@ async def _run_async(args, cfg: Config) -> int:
         if listening is not None:
             listening.cancel()
 
-    if not args.no_tap:
+    def watch_input() -> bool:
+        """Esc and the user's own input, from now on. False: a live run may not go on."""
+        nonlocal monitor
+        if args.no_tap:
+            return True
         from .act.interrupt import UserInputMonitor
 
         loop = asyncio.get_running_loop()
@@ -1107,16 +1141,110 @@ async def _run_async(args, cfg: Config) -> int:
             if live:
                 out("refusing --live without the input monitor")
                 monitor.stop()
-                tasks.close()
-                tele.close()
-                await aclose_all()
-                capturer.stop()
-                return 2
+                return False
         else:
             out(
-                f"input tap on: {'Esc' if cfg.stop_presses == 1 else 'Esc twice within 1 s'} stops everything"
+                f"input tap on: {'Esc' if cfg.stop_presses == 1 else 'Esc twice within 1 s'} stops "
+                + ("this task" if keep else "everything")
                 + ("; your input pauses the agent" if live else "")
             )
+        return True
+
+    # With --keep-listening only while a task runs: between tasks Esc and the
+    # mouse are the user's alone, and Windows drops a hook that is once slow.
+    if not keep and not watch_input():
+        tasks.close()
+        tele.close()
+        await aclose_all()
+        capturer.stop()
+        return 2
+
+    def report(result) -> None:
+        """How a task ended, on the pill, in the terminal and in its log."""
+        said = brain.said[-1] if brain.said else ""
+        show = indicator.rest if keep else indicator.finish
+        text = result.summary or result.error or ""
+        if result.status == "asked" or text.startswith("verified complete by"):
+            text = said or (text if result.status == "asked" else task_text)
+        show(result.status, text)
+        if result.status == "unverified":
+            out(
+                f"result: unverified after {result.turns} turn(s), {result.commands} command(s); "
+                f"model claimed: {result.summary}"
+            )
+            out(f"  why: {result.error}")
+        else:
+            out(
+                f"result: {result.status} after {result.turns} turn(s), {result.commands} command(s)"
+                + (f": {result.summary}" if result.summary else "")
+                + (f" [{result.error}]" if result.error else "")
+            )
+        print(
+            "\nPer-action clocks (ms): obs=observation net=transport inf=inference line=writing the line "
+            "disp=dispatch app=app response fb=feedback"
+        )
+        print(timing_table(result.timings))
+        cs = capturer.stats
+        print(
+            f"\ncapture: {cs['grabs']} grabs, {cs['kept']} kept by change gate, last grab {cs['grab_ms']} ms, "
+            f"encode {cs['encode_ms']} ms"
+            + (f", errors {cs['errors']} ({capturer.last_error})" if cs["errors"] else "")
+        )
+        print(f"log: {tele.path}")
+        tele.close()
+        _print_run_tokens(tele.path)
+
+    earlier: list[tuple[float, str, str]] = []  # when, request, result: for "that" and "again"
+
+    async def run_one(task: str):
+        """One task of a session that goes on: whatever happens to it, the next one can be said."""
+        try:
+            if elements is not None:
+                elements.clear()  # of the window that was in front back then
+            capturer.resume(look_at())
+            return await brain.run(task)
+        except Exception as exc:
+            traceback.print_exc()
+            return RunResult("error", error=f"{type(exc).__name__}: {exc}"[:300])
+
+    async def next_request(result) -> str:
+        """Wait for it with nothing watched: no screen, no controls, no keys, only the microphone."""
+        nonlocal tele, brain, monitor
+        from .server.session import HISTORY_TTL_S, TASK_HISTORY, history_hint
+
+        executor.release_all()
+        capturer.pause()
+        if monitor:
+            monitor.stop()
+            monitor = None
+        killswitch.reset()
+        said = " ".join(brain.said[-2:])
+        outcome = result.summary or said or result.error or result.status
+        if result.status != "done":
+            outcome = f"not finished ({result.status}); {outcome}"
+        # Said while the task was ending, so the model never heard it: the next one.
+        missed = [u for u in brain.transcript[brain.heard :] if not _same_words(u, task_text)]
+        asked_for = task_text if missed else getattr(brain, "task", task_text)
+        earlier.append((clock.now(), asked_for[:300], outcome[:400]))
+        report(result)
+        tele = Telemetry(cfg.runs_dir, clock)
+        start_log()
+        listener = brain._listener  # type: ignore[attr-defined]
+        brain = new_brain()
+        brain._listener = listener  # type: ignore[attr-defined]
+        heard = listener.next(brain, asked=result.status == "asked")
+        if missed and result.status != "stopped":
+            heard.cancel()
+            text = " ".join(missed)
+            brain.add_utterance(text)
+        else:
+            out("listening for the next request")
+            text = await heard
+        fresh = [(q, a, True) for t, q, a in earlier[-TASK_HISTORY:] if clock.now() - t <= HISTORY_TTL_S]
+        if fresh:
+            brain.hints.append(history_hint(fresh))
+            brain.private_hints.append(brain.hints[-1])  # in the prompt, never in the log
+        return text
 
     task_text = args.text
     voice_task = None
@@ -1153,22 +1281,33 @@ async def _run_async(args, cfg: Config) -> int:
         if not task_text:
             out("nothing to do: pass --text or --voice/--voice-file")
             return 2
-        # The database outlives this process. A new request owns its notes,
-        # even if a previous command left an unfinished task active.
-        request = tasks.add(task_text, activate=True)
-        brain.note_task_id = request.id
-        out(f"task: {task_text}")
-        indicator.task(task_text)
-        if prompt:
-            prompt.task = task_text
-        result = await brain.run(task_text)
+        while True:
+            # The database outlives this process. A new request owns its notes,
+            # even if a previous command left an unfinished task active.
+            request = tasks.add(task_text, activate=True)
+            brain.note_task_id = request.id
+            out(f"task: {task_text}")
+            indicator.task(task_text)
+            if prompt:
+                prompt.task = task_text
+            if keep and not watch_input():
+                return 2
+            result = await (run_one if keep else brain.run)(task_text)
+            # The planner can activate another task or finish this one explicitly.
+            # In a session that goes on, a task that was stopped is over too: the
+            # next request must not find it in its list and take it up again.
+            if (keep or result.status == "done") and (record := tasks.get(request.id)) and record.status != "done":
+                tasks.done(request.id)
+            if not keep:
+                break
+            try:
+                task_text = await next_request(result)
+            except Exception as exc:
+                out(f"voice input stopped: {exc}")
+                return 2
     except KeyboardInterrupt:
         killswitch.trigger("Ctrl+C")
         raise
-    else:
-        # The planner can activate another task or finish this one explicitly.
-        if result.status == "done" and (record := tasks.get(request.id)) and record.status != "done":
-            tasks.done(request.id)
     finally:
         executor.release_all()
         capturer.stop()
@@ -1180,33 +1319,7 @@ async def _run_async(args, cfg: Config) -> int:
             voice_task.cancel()
         await aclose_all()
 
-    said = brain.said[-1] if brain.said else ""
-    indicator.finish(result.status, (said if result.status == "asked" else "") or result.summary or result.error or "")
-    if result.status == "unverified":
-        out(
-            f"result: unverified after {result.turns} turn(s), {result.commands} command(s); "
-            f"model claimed: {result.summary}"
-        )
-        out(f"  why: {result.error}")
-    else:
-        out(
-            f"result: {result.status} after {result.turns} turn(s), {result.commands} command(s)"
-            + (f": {result.summary}" if result.summary else "")
-            + (f" [{result.error}]" if result.error else "")
-        )
-    print(
-        "\nPer-action clocks (ms): obs=observation net=transport inf=inference line=writing the line "
-        "disp=dispatch app=app response fb=feedback"
-    )
-    print(timing_table(result.timings))
-    cs = capturer.stats
-    print(
-        f"\ncapture: {cs['grabs']} grabs, {cs['kept']} kept by change gate, last grab {cs['grab_ms']} ms, "
-        f"encode {cs['encode_ms']} ms" + (f", errors {cs['errors']} ({capturer.last_error})" if cs["errors"] else "")
-    )
-    print(f"log: {tele.path}")
-    tele.close()
-    _print_run_tokens(tele.path)
+    report(result)
     tasks.close()
     ok = {"done", "asked", "max_turns"} | ({"unverified"} if not live else set())  # dry-run cannot verify
     return 0 if result.status in ok else 1
@@ -1218,10 +1331,57 @@ def _indicator(args):
     return getattr(args, "indicator", None) or Indicator()
 
 
+def _same_words(a: str, b: str) -> bool:
+    return re.findall(r"\w+", a.casefold()) == re.findall(r"\w+", b.casefold())
+
+
+class _Listener:
+    """Where spoken requests go. The first one is a task of its own; what is
+    said while it runs reaches its brain. `next`: the task is over."""
+
+    SURE = 0.7  # between tasks nobody may be talking to it: overheard talk scored up to 0.65, requests 0.77 and more
+    ANSWER = 0.1  # right after its own question even a bare "yes" (0.13) is meant for it
+    ANSWER_S = 30.0
+
+    def __init__(self, brain, keep: bool) -> None:
+        self.brain, self.keep = brain, keep
+        self.first: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.ended = ""  # why the microphone is gone
+        self._partial = ""  # what a task was started from, until its final text comes
+        self._asked_until = 0.0
+
+    def threshold(self) -> float:
+        if not self.keep:
+            return 0.5
+        return self.ANSWER if time.monotonic() < self._asked_until and not self.first.done() else self.SURE
+
+    def intent(self, text: str) -> None:
+        self.brain.task_from_partial = True
+        if not self.first.done():
+            self._partial = text
+            self.first.set_result(text)
+
+    def final(self, text: str) -> None:
+        started, self._partial = self._partial, ""
+        if self.first.done():
+            self.brain.add_utterance(text)
+        elif not _same_words(started, text):  # else the task it started is already over
+            self.first.set_result(text)
+            self.brain.add_utterance(text)
+
+    def next(self, brain, *, asked: bool) -> asyncio.Future:
+        if self.ended:
+            raise RuntimeError(self.ended)
+        self.brain, self.first = brain, asyncio.get_running_loop().create_future()
+        self._asked_until = time.monotonic() + self.ANSWER_S if asked else 0.0
+        return self.first
+
+
 async def _voice_start(args, cfg: Config, decider, brain, out):
     """Start the voice pipeline; return the first utterance addressed to us
     (possibly a partial, before the user finished speaking)."""
     from .audio import VoicePipeline, local_speech, make_stt, mic_chunks, wav_chunks
+    from .audio.sources import steady_mic
     from .audio.stt import missing_key
     from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
     from .audio.early import early_enabled
@@ -1244,18 +1404,18 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
             f"No key for speech to text {stt.name}, so nothing was recorded. Set "
             f"{KEY_ENV_FOR.get(vendor, 'an API key for ' + vendor)}, pick another --stt, or run freefall doctor."
         )
-    first: asyncio.Future = asyncio.get_running_loop().create_future()
+    keep = bool(getattr(args, "keep_listening", False))
+    listener = brain._listener = _Listener(brain, keep)  # type: ignore[attr-defined]
+    first = listener.first
     indicator = _indicator(args)
 
     def on_intent(text: str) -> None:
         out(f"voice intent: {text!r}")
-        brain.task_from_partial = True
-        if not first.done():
-            first.set_result(text)
+        listener.intent(text)
 
     def on_final(text: str) -> None:
         out(f"voice final: {text!r}")
-        brain.add_utterance(text)
+        listener.final(text)
 
     pipe = VoicePipeline(
         stt,
@@ -1264,12 +1424,15 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         on_intent=on_intent,
         on_final=on_final,
         early=early_enabled(cfg),
+        final_threshold=listener.threshold,
         on_state=indicator.voice if indicator.enabled else None,
         on_audio=indicator.audio if indicator.enabled else None,
     )
     if not args.voice_file and local_speech.is_local(cfg.stt):
         local_speech.preload(cfg.stt)  # or the first request waits seconds for the model to load
-    source = wav_chunks(args.voice_file, realtime=True) if args.voice_file else mic_chunks()
+    source = (
+        wav_chunks(args.voice_file, realtime=True) if args.voice_file else steady_mic(out) if keep else mic_chunks()
+    )
     out(f"voice: {'file ' + args.voice_file if args.voice_file else 'microphone'} -> VAD -> {stt.name}")
 
     async def mic_with_feedback():
@@ -1278,7 +1441,7 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         warned_stt = warned_decision = False
         async for chunk in source:
             yield chunk
-            if first.done():
+            if listener.first.done():
                 continue
             if not warned_stt and pipe.stt_failures:
                 out(f"speech-to-text failed ({pipe.stt_failures[-1]}). Check --stt. Still listening.")
@@ -1295,12 +1458,13 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
             async with aclosing(source):
                 await pipe.run(source if args.voice_file else mic_with_feedback())
         except asyncio.CancelledError:
-            first.cancel()
+            listener.first.cancel()
             raise
         except Exception as exc:
-            if not first.done():
-                first.set_exception(exc)
-            elif not first.cancelled():
+            listener.ended = str(exc) or type(exc).__name__
+            if not listener.first.done():
+                listener.first.set_exception(exc)
+            elif not listener.first.cancelled():
                 out(f"voice input stopped: {exc}")
         else:
             if not first.done():
@@ -1639,6 +1803,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     r.add_argument("--text", help="task text")
     r.add_argument("--voice", action="store_true", help="listen on the microphone")
+    r.add_argument(
+        "--keep-listening",
+        action="store_true",
+        help="with --voice: after each task listen for the next one, until you stop it. Esc stops the task only",
+    )
     r.add_argument("--voice-file", help="use a 16-bit WAV file as the microphone")
     r.add_argument(
         "--stt",

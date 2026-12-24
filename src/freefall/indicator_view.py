@@ -27,6 +27,7 @@ WAIT_S = 60  # safety/gate.py terminal_confirm gives up after this long
 IGNORED_S = 4.0
 HINT_S = 8.0
 SAID_S = 5.0
+RESULT_S, QUESTION_S = 6.0, 30.0  # a result, or a question it asked, while it listens on
 ACTED_S = 1.0  # an action stays up this long: a click takes milliseconds
 
 # state: (icon, colour, animated, English, Russian)
@@ -72,6 +73,7 @@ WORDS = {
     "esc1": ("Esc: stop", "Esc: стоп"),
     "esc2": ("Esc twice: stop", "Esc дважды: стоп"),
     "off": ("OFF", "ВЫКЛЮЧЕН"),
+    "question": ("Has a question, answer it aloud", "Есть вопрос, ответьте голосом"),
 }
 
 
@@ -108,6 +110,7 @@ class Model:
         self.said = ("", 0.0)
         self.acted = ("", 0.0)
         self.final: tuple[str, str] | None = None
+        self.result = ("", "", 0.0)  # of the last task, while it listens for the next: status, text, until
         self.off = False
 
     def word(self, key: str) -> str:
@@ -143,6 +146,11 @@ class Model:
                 self.said = (text, now + SAID_S)
             elif self.state == "acting":
                 self.acted = (text, now + ACTED_S)
+        elif kind == "result":
+            name = msg["s"] if msg["s"] in FINAL else "error"
+            self.result = (name, text, now + (QUESTION_S if name == "asked" else RESULT_S))
+            self.task, self.state, self.detail, self.flash = None, "starting", "", None
+            self.said = self.acted = ("", 0.0)
         elif kind == "final":
             self.final = (msg["s"] if msg["s"] in FINAL else "error", text)
 
@@ -161,6 +169,10 @@ class Model:
         if self.task is None and state == "starting" and self.mic != "off":
             if self.voice != "idle":
                 state, detail = self.voice, self.partial
+            elif now < self.result[2]:
+                icon, color, en, ru = FINAL[self.result[0]]
+                title = self.word("question") if self.result[0] == "asked" else ru if self.ru else en
+                return View(icon, color, title, self.result[1], badge, badge_color, mic)
             elif self.flash and now < self.flash[2]:
                 state, detail = self.flash[:2]
             elif self.mic == "silent":

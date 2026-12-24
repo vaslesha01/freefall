@@ -1,6 +1,7 @@
 """Freefall from a desktop icon on Windows: no terminal at any point.
 
-One double click starts one spoken task. What the terminal showed goes to
+One double click and it listens: after each spoken task for the next one, until
+it is stopped. What the terminal showed goes to
 runs/desktop.log, questions and errors open in a window (dialogs.py), and the
 pill at the top of the screen (indicator.py) shows the rest. A second double
 click while it runs offers to stop it.
@@ -28,9 +29,11 @@ TEXT = {
     "start": ("Let Freefall use the mouse and keyboard?", "Разрешить Freefall управлять мышью и клавиатурой?"),
     "start_more": (
         "It will click and type on this computer to do what you say, and asks first before risky actions. "
-        "Press Esc{} to stop it.\n\nIn plan mode it only shows what it would do.",
+        "Esc{} stops the task, a second double click on the icon closes Freefall. Between tasks only "
+        "the microphone is on.\n\nIn plan mode it only shows what it would do.",
         "Он будет сам нажимать и печатать, выполняя то, что вы скажете. Перед опасными действиями спросит. "
-        "Остановить: Esc{}.\n\nВ режиме плана он только показывает, что сделал бы.",
+        "Esc{} останавливает задачу, повторный двойной клик по ярлыку закрывает Freefall. Между задачами "
+        "включён только микрофон.\n\nВ режиме плана он только показывает, что сделал бы.",
     ),
     "live": ("Yes, for real", "Да, по-настоящему"),
     "plan": ("Plan only", "Только план"),
@@ -147,7 +150,7 @@ def main(log: Path, load_key=lambda: "", run=None) -> int:
             mode = pick_mode(t, lambda: one.stopping)
             if not mode:
                 return 0
-            argv = ["run", "--voice", "--indicator", "--ask-in-window"]
+            argv = ["run", "--voice", "--keep-listening", "--indicator", "--ask-in-window"]
             if mode == "live":
                 argv += ["--live", "--yes-live"]  # asked above
             if run is None:

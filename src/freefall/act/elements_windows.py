@@ -243,7 +243,7 @@ class WindowsElements(ElementStore):
         """As the client's store, but the table must also be read after the
         last line that may have moved the focus."""
         if self._thread.is_alive():
-            end = self._loop.time() + max(timeout, 0.6 if self.received else 1.5)
+            end = self._loop.time() + max(timeout, 0.6 if self.latest is not None else 1.5)
             while (t := self.latest) is None or t.frame_seq < seq or t.t < self.moved_t():
                 left = end - self._loop.time()
                 if left <= 0:

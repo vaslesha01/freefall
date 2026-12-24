@@ -22,6 +22,7 @@ from typing import Callable
 
 LIST_S = 10
 WINDOW_S = 10.0  # how long an app may take to show its window
+CLOSE_S = 0.6  # how long a window that was told to close may take
 REMOVERS = re.compile(r"(?i)\b(uninstall|remove|удал\w*|деинсталл\w*)\b")
 LINK = re.compile(r"(?i)^https?://\S+$")
 
@@ -82,6 +83,10 @@ def is_window_of(title: str, name: str) -> bool:
     return re.search(r"[-–—|] " + re.escape(name) + r"$", title) is not None
 
 
+# The desktop, the taskbar, Start, search and notifications.
+SHELL = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Windows.UI.Core.CoreWindow"}
+
+
 class Windows:
     """The windows on the desktop, and bringing one to the front."""
 
@@ -91,6 +96,8 @@ class Windows:
         self._u.GetForegroundWindow.restype = w.HWND
         for name in ("IsWindowVisible", "IsIconic", "SetForegroundWindow", "BringWindowToTop"):
             getattr(self._u, name).argtypes = [w.HWND]
+        self._u.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
+        self._u.GetWindow.argtypes, self._u.GetWindow.restype = [w.HWND, w.UINT], w.HWND
         self._u.EnumWindows.argtypes = [self._each, w.LPARAM]
         self._u.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
         self._u.GetWindowRect.argtypes = [w.HWND, ctypes.POINTER(w.RECT)]
@@ -119,6 +126,12 @@ class Windows:
         self._u.EnumWindows(self._each(each), 0)
         return out
 
+    def of_an_app(self, hwnd: int) -> bool:
+        """An app's own window: not a dialog, the desktop, the taskbar or Start."""
+        name = ctypes.create_unicode_buffer(80)
+        self._u.GetClassNameW(hwnd, name, 80)
+        return bool(name.value) and name.value not in SHELL and not self._u.GetWindow(hwnd, 4)  # GW_OWNER
+
     def centre(self, hwnd: int) -> tuple[float, float]:
         r = w.RECT()
         self._u.GetWindowRect(hwnd, ctypes.byref(r))
@@ -143,6 +156,52 @@ class Windows:
                     self._u.AttachThreadInput(me, other, False)
             time.sleep(0.05)
         return self.front() == hwnd
+
+
+class Fronts:
+    """The windows a task had in front. A close shortcut goes to whatever is in
+    front: once the window that was meant is gone, that is the next one."""
+
+    def __init__(self, windows: Windows) -> None:
+        self.windows = windows
+        self._had: dict[int, str] = {}
+
+    def note(self) -> int:
+        """Remember the window in front now."""
+        hwnd = self.windows.front()
+        if hwnd and self.windows.of_an_app(hwnd):
+            self._had[hwnd] = self._name(self.windows.titles().get(hwnd) or self._had.get(hwnd, ""))
+        return hwnd
+
+    def settle(self, hwnd: int) -> None:
+        """Wait until a close shortcut took this window away, or it asks something."""
+        end = time.monotonic() + CLOSE_S
+        while time.monotonic() < end and self.windows.front() == hwnd:
+            time.sleep(0.03)
+
+    def closed(self) -> list[str]:
+        """Names of those that are gone."""
+        now = self.windows.titles() if self._had else {}
+        return [name for hwnd, name in self._had.items() if hwnd not in now]
+
+    def next_one(self) -> str:
+        """The window a close shortcut would hit now, if one is gone already."""
+        return self.in_front() if self.closed() else ""
+
+    def in_front(self) -> str:
+        hwnd = self.windows.front()
+        return self._name(self.windows.titles().get(hwnd, "") if self.windows.of_an_app(hwnd) else "the desktop")
+
+    @staticmethod
+    def _name(title: str) -> str:
+        return " ".join(title.split())[:80] or "a window without a name"
+
+
+def working_at() -> tuple[float, float] | None:
+    """The centre of the app window in front, None when there is none."""
+    windows = Windows()
+    hwnd = windows.front()
+    return windows.centre(hwnd) if hwnd in windows.titles() and windows.of_an_app(hwnd) else None
 
 
 class Apps:

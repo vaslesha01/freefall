@@ -838,6 +838,7 @@ CLOSE_COMBOS = [{"cmd", "q"}, {"cmd", "w"}]
 # a tab or document, Ctrl+Q quits (Linux apps, Firefox, Chrome).
 WINDOWS_CLOSE_COMBOS = [{"option", "f4"}, {"control", "f4"}, {"control", "w"}, {"control", "q"}]
 CLOSE_REASON = "quits or closes"
+NEXT_WINDOW_REASON = "closes one more window"
 MULTILINE_REASON = "multiline text presses Return"
 
 
@@ -2329,6 +2330,9 @@ class SafetyGate:
         self.live = live
         self.confirmations = confirmations
         self.held: set[str] = set()
+        # The window a close shortcut would hit after the task closed one
+        # already ("": it closed none), from a client that can tell.
+        self.next_window: Callable[[], str] = lambda: ""
         # Typed since the last Return (TYPED_LINE_CAP); updated in finalize.
         # The server gives every gate of a session the session's record.
         self.line = TypedLine()
@@ -2807,6 +2811,10 @@ class SafetyGate:
         # Holding a key does not ask by itself. With confirmations off,
         # only quit and close shortcuts and credentials, signatures and
         # payments (`force`) ask; deny rules still hold.
+        if v.action != "deny" and self.closes(cmd) and (name := self.next_window()):
+            # Alt+F4 once more hits whatever was behind the window that closed:
+            # a low risk score says nothing about that one.
+            return Verdict("confirm", f"{NEXT_WINDOW_REASON}: {name}", v.risk, v.decision_ms, v.backend, force=True)
         if v.action == "allow":
             again = self.rule_check(cmd)
             settled = self._unclear(again) and self._low(v.risk, v.backend)

@@ -31,6 +31,12 @@ class KillSwitch:
             self.reason = reason
             self._stopped.set()
 
+    def reset(self) -> None:
+        """Ready for the next task of a session that goes on (--keep-listening)."""
+        self._last_esc = None
+        self.reason = None
+        self._stopped.clear()
+
     @property
     def stopped(self) -> bool:
         return self._stopped.is_set()

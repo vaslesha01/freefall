@@ -43,6 +43,8 @@ class Capturer:
         self.on_frame = on_frame
         self.on_capture_lost = on_capture_lost
         self._stop = threading.Event()
+        self._go = threading.Event()  # cleared: paused, nothing is captured
+        self._go.set()
         self._thread: threading.Thread | None = None
         self.stats = {"grabs": 0, "kept": 0, "errors": 0, "grab_ms": 0.0, "encode_ms": 0.0}
         self.last_error: str | None = None
@@ -55,6 +57,8 @@ class Capturer:
         self.stats["grabs"] += 1
         self.stats["grab_ms"] = round((t1 - t0) * 1000, 1)
         keep, changed, score = self.gate.check(img, t)
+        if not self._go.is_set():
+            return None  # paused while it was grabbing
         if not keep:
             # The screen still matches the newest kept frame: record that so the
             # observation clock measures real staleness, not gate hold time.
@@ -83,6 +87,8 @@ class Capturer:
     def _run(self) -> None:
         period = 1.0 / max(self.fps, 0.1)
         while not self._stop.is_set():
+            if not self._go.wait(0.5):
+                continue
             start = time.monotonic()
             try:
                 self.capture_once()
@@ -102,8 +108,24 @@ class Capturer:
             self._thread.start()
         return self
 
+    def pause(self) -> None:
+        """Look at nothing until resume(), and forget the frames there are."""
+        self._go.clear()
+        self.ring.clear()
+
+    def resume(self, display: DisplayGeometry | None = None) -> None:
+        """Go on with a new frame, also after a capture that failed."""
+        self.display = display or self.display
+        self.ring.clear()
+        self.gate = ChangeGate(self.gate.threshold, self.gate.heartbeat_s)
+        if self._thread is not None and not self._thread.is_alive():
+            self._thread = None
+        self._go.set()
+        self.start()
+
     def stop(self) -> None:
         self._stop.set()
+        self._go.set()
         if self._thread:
             self._thread.join(timeout=2.0)
             self._thread = None

@@ -78,6 +78,8 @@ class VoicePipeline:
     decider: Decider | None
     partial_every_s: float = 1.0
     act_threshold: float = 0.7
+    # From which probability a finished utterance counts as addressed.
+    final_threshold: Callable[[], float] = lambda: 0.5
     min_words_for_intent: int = 4
     # Transcribe the final in the VAD's hangover pause (audio/early.py).
     early: bool = False
@@ -250,7 +252,7 @@ class VoicePipeline:
         # fail closed, so speech nobody judged as addressed never starts a task.
         if p is None:
             self.had_final_decision_failure = True
-        kind = "final" if (p is not None and p >= 0.5) else "ignored"
+        kind = "final" if (p is not None and p >= self.final_threshold()) else "ignored"
         self.events.append(VoiceEvent(kind, text, time.monotonic() - start, p, stt_ms, dms))
         if kind == "ignored":
             self._state("ignored", text)

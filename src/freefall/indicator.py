@@ -78,11 +78,23 @@ class Indicator:
     def voice(self, kind: str, text: str = "") -> None: ...
     def audio(self, pcm: bytes) -> None: ...
     def task(self, text: str) -> None: ...
+    def rest(self, status: str, text: str = "") -> None: ...
     def finish(self, status: str, text: str = "") -> None: ...
     def close(self) -> None: ...
 
     def confirming(self, confirm):
         return confirm
+
+
+def plain(text: str, ru: bool) -> str:
+    """Why a task ended, for a person: the log keeps the exact words."""
+    if text.startswith("Esc pressed"):
+        return ""  # the title says it was stopped, and they pressed it
+    if text == "the user took over":
+        return "Вы взяли управление на себя" if ru else "You took over"
+    if text.endswith(" denied") and text.count(" ") == 1:
+        return "Действие не разрешено" if ru else "The action was not allowed"
+    return text
 
 
 class WindowsIndicator(Indicator):
@@ -167,12 +179,18 @@ class WindowsIndicator(Indicator):
 
         return ask
 
+    def _status(self, status: str) -> str:
+        # In plan mode nothing ran, so nothing could be checked.
+        return "planned" if not self.live and status in ("done", "unverified", "max_turns") else status
+
+    def rest(self, status: str, text: str = "") -> None:
+        """A task ended and the next one may be said."""
+        self._send(k="result", s=self._status(status), text=plain(text, self.ru))
+
     def finish(self, status: str, text: str = "") -> None:
         if self._finished:
             return
-        if not self.live and status in ("done", "unverified", "max_turns"):
-            status = "planned"  # nothing ran, so nothing could be checked
-        self._send(k="final", s=status, text=text)
+        self._send(k="final", s=self._status(status), text=plain(text, self.ru))
         self._finished = True
 
     def close(self) -> None:
